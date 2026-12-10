@@ -1,0 +1,23 @@
+[project]
+name = "codex-worker-server"
+version = "0.2.0"
+requires-python = ">=3.12"
+dependencies = ["mcp==2.3.0", "openai-codex==0.175.0"]
+
+[dependency-groups]
+dev = ["pytest>=8,<10", "pytest-asyncio>=1,<2"]
+
+[build-system]
+requires = ["uv_build==0.13.6"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "codex_worker"
+module-root = ""
+
+[tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { file = "codex_worker/**/*" }]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Codex 任务</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      font: 13px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+      color: var(--color-text-primary, CanvasText);
+      background: var(--color-background-primary, Canvas);
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    button, select {
+      font: inherit;
+      color: inherit;
+      border: 1px solid var(--color-border-secondary, var(--color-border-primary, #8886));
+      background: var(--color-background-secondary, transparent);
+      border-radius: 7px;
+      padding: 5px 9px;
+    }
+    button { cursor: pointer; }
+    button:hover { background: var(--color-background-tertiary, #8882); }
+    button:focus-visible, select:focus-visible, summary:focus-visible {
+      outline: 2px solid var(--color-text-info, #668bc2);
+      outline-offset: 2px;
+    }
+    button:disabled { opacity: .55; cursor: default; }
+    .wrap { max-width: 680px; margin: auto; padding: 18px 16px 28px; }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    h1 { font-size: 18px; line-height: 1.3; letter-spacing: -.02em; margin: 0; }
+    header label { display: flex; align-items: center; gap: 7px; color: var(--color-text-secondary, GrayText); }
+    header select { min-width: 48px; }
+    #sync { font-size: 11px; color: var(--color-text-secondary, GrayText); margin: 8px 0 12px; }
+    #notice { color: var(--color-text-danger, #c35b55); overflow-wrap: anywhere; }
+    #notice:empty { display: none; }
+    .empty {
+      padding: 32px 14px;
+      text-align: center;
+      border: 1px dashed var(--color-border-secondary, #8886);
+      border-radius: 12px;
+      color: var(--color-text-secondary, GrayText);
+    }
+    .job {
+      border: 1px solid var(--color-border-secondary, var(--color-border-primary, #8885));
+      border-radius: 12px;
+      margin: 9px 0;
+      background: var(--color-background-secondary, transparent);
+      overflow: hidden;
+    }
+    .job-head { padding: 13px 13px 10px; }
+    .top { display: flex; gap: 8px; align-items: flex-start; justify-content: space-between; }
+    .title { font-weight: 650; font-size: 14px; overflow-wrap: anywhere; }
+    .status {
+      white-space: nowrap;
+      font-size: 11px;
+      border-radius: 20px;
+      padding: 2px 8px;
+      background: var(--color-background-tertiary, #8882);
+      color: var(--color-text-secondary, GrayText);
+    }
+    .status.running, .status.starting, .status.cancelling { color: var(--color-text-info, #5485c4); background: #688db322; }
+    .status.completed, .status.succeeded { color: var(--color-text-success, #4b966f); background: #63a77a22; }
+    .status.failed, .status.error, .status.cancelled, .status.canceled, .status.timed_out { color: var(--color-text-danger, #c35b55); background: #c76e6522; }
+    .id, .meta, .event { color: var(--color-text-secondary, GrayText); font-size: 12px; overflow-wrap: anywhere; }
+    .id { margin-top: 2px; font-family: ui-monospace, monospace; }
+    .event { margin-top: 9px; }
+    .meta { margin-top: 4px; }
+    details { border-top: 1px solid var(--color-border-secondary, #8884); }
+    summary { padding: 9px 13px; cursor: pointer; color: var(--color-text-secondary, GrayText); font-size: 12px; }
+    details[open] summary { border-bottom: 1px solid var(--color-border-secondary, #8883); }
+    .detail { padding: 11px 13px; }
+    .detail h3 { font-size: 11px; color: var(--color-text-secondary, GrayText); margin: 13px 0 5px; }
+    .detail p { margin: 4px 0; overflow-wrap: anywhere; }
+    .detail pre {
+      font: 12px/1.5 ui-monospace, monospace;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      max-height: 250px;
+      overflow: auto;
+      margin: 5px 0;
+    }
+    .actions { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 12px; }
+    .fallback { margin-top: 10px; padding: 8px; border-radius: 7px; background: var(--color-background-tertiary, #8882); }
+    .fallback code { display: block; overflow-wrap: anywhere; user-select: all; margin: 5px 0; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>Codex 任务</h1>
+      <label for="limit">并发数
+        <select id="limit" disabled aria-label="当前对话的并发数">
+          <option>1</option><option>2</option><option>3</option><option>4</option>
+        </select>
+      </label>
+    </header>
+    <div id="sync" aria-live="polite">正在连接…</div>
+    <p id="notice" role="status"></p>
+    <main id="jobs" aria-label="任务列表"></main>
+  </div>
+  <!--bundle-->
+</body>
+</html>

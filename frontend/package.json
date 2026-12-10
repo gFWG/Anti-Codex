@@ -1,0 +1,9 @@
+{
+  "private": true,
+  "scripts": {
+    "build": "esbuild panel.js --bundle --minify --legal-comments=inline --outfile=../plugin/worker/codex_worker/panel.bundle.js"
+  },
+  "dependencies": {"@modelcontextprotocol/ext-apps": "2.1.0"},
+  "devDependencies": {"esbuild": "0.25.12"}
+}
+

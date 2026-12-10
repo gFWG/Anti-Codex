@@ -1,0 +1,10 @@
+Codex Worker 0.2.0 · Antigravity App
+
+1. 在同一 Windows 用户下先登录 Codex。确保 Antigravity 可以从 PATH 启动 uv 与 uvx。
+2. 解压整个安装包到 %USERPROFILE%\.gemini\config\plugins。插件清单应位于 codex-worker\plugin.json。
+3. 重新启动 Antigravity App。在聊天中说明项目的绝对路径，要求用 Codex 执行任务并打开任务侧栏。
+
+首次启动由 uv 准备 Python 3.12 和锁定依赖，前端已经内置。插件优先复用本机兼容的 Codex CLI；需要配套运行时时，首个任务会下载并安装它。
+
+任务默认只读。每个聊天默认可同时运行 2 个任务，可在侧栏调整为 1–4 个。队列重启后清空，已有的原生 Codex 会话可以通过 Thread ID 继续。
+若“在 Codex 中打开”被宿主拒绝，可使用面板提供的 codex resume 命令，或让当前聊天使用该 Thread ID 继续任务。

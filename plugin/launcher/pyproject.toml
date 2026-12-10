@@ -1,0 +1,14 @@
+[project]
+name = "codex-worker-launcher"
+version = "0.2.0"
+requires-python = ">=3.12"
+
+[project.scripts]
+codex-worker = "codex_worker_launcher:main"
+
+[tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { file = "src/**/*.py" }]
+
+[build-system]
+requires = ["uv_build==0.13.6"]
+build-backend = "uv_build"
