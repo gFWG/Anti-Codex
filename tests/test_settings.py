@@ -13,32 +13,42 @@ from codex_worker.jobs import Manager
 
 async def test_chat_defaults_apply_only_to_new_tasks_and_keep_explicit_overrides(tmp_path):
     manager = Manager(AsyncMock())
-    original = {"model": None, "effort": None, "limit": 2}
+    original = {"model": None, "effort": None, "limit": 2, "default_timeout_sec": 86400}
     assert manager.settings("A") == original
     assert not manager.queues
-    assert manager.configure("A", model="Custom-Model", effort="xhigh", limit=1) == {
-        "model": "Custom-Model", "effort": "xhigh", "limit": 1,
+    assert manager.configure("A", model="Custom-Model", effort="xhigh", limit=1, default_timeout_sec=120) == {
+        "model": "Custom-Model", "effort": "xhigh", "limit": 1, "default_timeout_sec": 120,
     }
     assert manager.settings("B") == original
     assert manager.list("A", limit=2) == {"limit": 2, "jobs": []}
     with pytest.raises(ValueError):
         manager.configure("A", model="another-model", effort="low", limit=0)
-    assert manager.settings("A") == {"model": "Custom-Model", "effort": "xhigh", "limit": 2}
+    assert manager.settings("A") == {
+        "model": "Custom-Model", "effort": "xhigh", "limit": 2, "default_timeout_sec": 120,
+    }
 
     cases = [
-        ("A", {}, ("Custom-Model", "xhigh")),
-        ("A", {"model": "Custom-Model"}, ("Custom-Model", "xhigh")),
-        ("A", {"model": "another-model"}, ("another-model", None)),
-        ("A", {"effort": "high"}, ("Custom-Model", "high")),
-        ("A", {"thread_id": "12345678-1234-1234-1234-123456789abc"}, (None, None)),
-        ("B", {}, (None, None)),
+        ("A", {}, ("Custom-Model", "xhigh", 120)),
+        ("A", {"model": "Custom-Model", "timeout_sec": 1}, ("Custom-Model", "xhigh", 1)),
+        ("A", {"model": "another-model"}, ("another-model", None, 120)),
+        ("A", {"effort": "high"}, ("Custom-Model", "high", 120)),
+        ("A", {"thread_id": "12345678-1234-1234-1234-123456789abc"}, (None, None, 120)),
+        ("B", {}, (None, None, 86400)),
     ]
     try:
         for chat, args, expected in cases:
             job = manager.submit(chat, prompt="Test", cwd=str(tmp_path), **args)
-            assert (job["model"], job["effort"]) == expected
-        manager.configure("A", model=None, effort=None, limit=2)
+            assert (job["model"], job["effort"], manager.get_job(chat, job["id"]).timeout_sec) == expected
+        assert any(job.status == "queued" for job in manager.queues["A"])
+        assert manager.configure("A", model=None, effort=None, limit=2)["default_timeout_sec"] == 120
+        for invalid in (0, 86401, True, 10.5):
+            with pytest.raises(ValueError, match="default_timeout_sec"):
+                manager.configure("A", model=None, effort=None, limit=2, default_timeout_sec=invalid)
+        manager.configure("A", model=None, effort=None, limit=2, default_timeout_sec=86400)
         assert manager.settings("A") == original
+        assert [job.timeout_sec for job in manager.queues["A"]] == [120, 1, 120, 120, 120]
+        new = manager.submit("A", prompt="After saving", cwd=str(tmp_path))
+        assert manager.get_job("A", new["id"]).timeout_sec == 86400
         assert (manager.list("A")["jobs"][0]["model"], manager.list("A")["jobs"][0]["effort"]) == (
             "Custom-Model", "xhigh",
         )

@@ -12,6 +12,7 @@ const labels = {
   cancelled: "已取消", canceled: "已取消", timed_out: "已超时"
 };
 const clock = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
+const tokenNumber = new Intl.NumberFormat();
 const custom = ":custom";
 let view = "tasks";
 let hasSnapshot = false;
@@ -28,7 +29,11 @@ function applyHostContext(context) {
 }
 
 function payload(value) {
-  if (value?.isError) throw new Error(value.content?.find(item => item.text)?.text || "请求失败");
+  if (value?.isError) {
+    const error = new Error(value.content?.find(item => item.text)?.text || "请求失败");
+    error.code = value.structuredContent?.code;
+    throw error;
+  }
   let data = value?.structuredContent;
   if (data == null) {
     const text = value?.content?.find(item => typeof item.text === "string")?.text;
@@ -96,9 +101,19 @@ function createCard(job) {
   const detailButtons = article.querySelectorAll("[data-detail]");
   const card = {
     article, title, detail, cancel, detailButtons, job,
-    status: pick(".status"), duration: pick(".duration"),
-    tab: "activity", data: null, error: "", pending: false, terminal: false, dirty: false, cancelling: false
+    status: pick(".status"), duration: pick(".duration"), divider: pick(".duration-divider"),
+    tab: "activity", data: null, error: "", pending: false, terminal: false, dirty: false, cancelling: false,
+    history: {
+      list: pick(".history-turns"), status: pick(".history-notice"), more: pick(".history-more"), result: pick(".history-result"),
+      turns: [], rendered: new Map(), messageIndex: 0, cursor: null, version: null, loaded: false, paged: false,
+      request: null, nextPageFailed: false, reloadRequired: false, error: "", notice: "", dirty: true, resultKey: null
+    }
   };
+  pick(".job-id").textContent = job.id;
+  card.history.more.onclick = () => void refreshHistory(card, {
+    older: !!card.history.cursor && (!card.history.error || card.history.nextPageFailed),
+    reload: card.history.reloadRequired, retry: true
+  });
   title.id = "job-title-" + job.id;
   article.setAttribute("aria-labelledby", title.id);
   detail.id = "job-detail-" + job.id;
@@ -108,9 +123,11 @@ function createCard(job) {
     expand.setAttribute("aria-expanded", String(!detail.hidden));
     expand.querySelector("span").textContent = detail.hidden ? "查看详情" : "收起详情";
     if (!detail.hidden) {
-      if (!card.data && !activeStatuses.has(card.job.status)) showDetail(card, "result");
+      if (!card.opened && !activeStatuses.has(card.job.status)) showDetail(card, "history");
+      card.opened = true;
       renderDetail(card);
       void refreshDetail(card);
+      void refreshHistory(card, { retry: true });
     }
   };
   for (const button of detailButtons) {
@@ -120,6 +137,7 @@ function createCard(job) {
     button.onclick = () => {
       showDetail(card, button.dataset.detail);
       renderDetail(card);
+      void refreshHistory(card, { retry: true });
     };
   }
   cancel.onclick = async () => {
@@ -164,6 +182,7 @@ function updateCard(card, job) {
   card.duration.textContent = current.started_at != null && duration
     ? (activeStatuses.has(status) ? "已运行 " : "耗时 ") + duration : "";
   card.duration.hidden = !card.duration.textContent;
+  card.divider.hidden = card.duration.hidden;
   card.cancel.hidden = !activeStatuses.has(status);
   card.cancel.disabled = !connection.online || status === "cancelling";
   const message = activeStatuses.has(status) ? healthLabels[current.health] : "";
@@ -194,11 +213,12 @@ function timeline(section, job) {
   section.append(list);
 }
 
-function result(section, job) {
-  const output = node("div", "detail-section");
-  const placeholder = activeStatuses.has(job.status) ? "任务完成后显示输出。" : "暂无输出。";
-  output.append(node("h3", "", "输出"), job.output ? node("pre", "", job.output) : node("p", "muted", placeholder));
-  section.append(output);
+function result(section, job, outputText) {
+  if (outputText) {
+    const output = node("div", "detail-section");
+    output.append(node("h3", "", "输出"), node("pre", "", outputText));
+    section.append(output);
+  }
   if (job.error) {
     const error = node("div", "detail-section");
     error.append(node("h3", "", "错误"), node("pre", "error", job.error));
@@ -217,11 +237,258 @@ function result(section, job) {
   }
 }
 
-function runInfo(section, job) {
+function keepOrder(parent, elements) {
+  for (const [index, element] of elements.entries()) {
+    const child = parent.children[index];
+    if (element !== child) parent.insertBefore(element, child ?? null);
+  }
+  while (parent.children.length > elements.length) parent.lastElementChild.remove();
+}
+
+function renderMessage(message) {
+  const lines = message.text.split("\n", 7);
+  const collapsible = lines.length > 6 || message.text.length > 240 || !!message.cursor;
+  const preview = lines.slice(0, 6).join("\n").slice(0, 240).replace(/[\ud800-\udbff]$/, "");
+  const text = collapsible && !message.expanded ? preview.trimEnd() + "…" : message.text;
+  if (message.content.data !== text) {
+    if (text.startsWith(message.content.data)) message.content.appendData(text.slice(message.content.length));
+    else message.content.data = text;
+  }
+  message.toggle.hidden = !collapsible;
+  message.toggle.textContent = message.expanded ? "收起全文" : "展开全文";
+  message.toggle.setAttribute("aria-expanded", String(message.expanded));
+  message.status.textContent = message.expanded ? message.error || (message.request ? "正在读取全文…" : "") : "";
+  message.status.classList.toggle("error", !!message.error);
+  message.retry.hidden = !message.expanded || !message.cursor || !!message.request;
+  message.retry.textContent = message.reloadRequired ? "重新读取历史" : "继续读取全文";
+}
+
+function createMessage(card, role) {
+  const user = role === "user";
+  const element = node("div", user ? "history-message user" : "history-message");
+  element.setAttribute("role", "group");
+  element.setAttribute("aria-label", user ? "用户消息" : "助手回复");
+  const body = node("div", "message-text");
+  body.id = card.detail.id + "-message-" + ++card.history.messageIndex;
+  const content = document.createTextNode("");
+  body.append(content);
+  const status = node("p", "message-state settings-message");
+  status.setAttribute("role", "status");
+  const retry = node("button", "history-control", "继续读取全文");
+  const toggle = node("button", "history-control message-toggle");
+  retry.type = toggle.type = "button";
+  toggle.setAttribute("aria-controls", body.id);
+  element.append(body, status, retry, toggle);
+  const message = { element, content, toggle, retry, status, role, expanded: false, request: null };
+  toggle.onclick = () => {
+    message.expanded = !message.expanded;
+    renderMessage(message);
+    if (message.expanded) void refreshMessage(card, message);
+  };
+  retry.onclick = () => {
+    toggle.focus();
+    if (message.reloadRequired) void refreshHistory(card, { reload: true });
+    else void refreshMessage(card, message);
+  };
+  return message;
+}
+
+async function refreshMessage(card, message) {
+  if (!message.cursor || message.request || message.reloadRequired || !connection.online) return;
+  const epoch = connection.epoch;
+  const request = {};
+  message.request = request;
+  message.error = "";
+  const valid = () => epoch === connection.epoch && message.request === request && cards.get(card.job.id) === card;
+  const visited = new Set();
+  renderMessage(message);
+  try {
+    while (valid() && message.expanded && message.cursor && !card.detail.hidden && card.tab === "history" && view === "tasks" && !document.hidden) {
+      if (visited.has(message.cursor)) throw new Error("全文续读没有进展。");
+      visited.add(message.cursor);
+      const data = await call("codex_history", { job_id: card.job.id, cursor: message.cursor });
+      if (!valid()) return;
+      if (typeof data?.text !== "string") throw new Error(data?.notice || "未收到全文内容。");
+      message.text += data.text;
+      message.cursor = data.next_cursor || null;
+      renderMessage(message);
+    }
+  } catch (error) {
+    if (valid()) {
+      message.reloadRequired = error.code === "history_cursor_expired";
+      message.error = "全文读取失败。" + (error.message || String(error));
+    }
+  } finally {
+    if (message.request === request) {
+      message.request = null;
+      if (epoch !== connection.epoch && message.cursor) message.error = "全文读取中断。";
+      renderMessage(message);
+    }
+  }
+}
+
+function updateHistoryTurns(card) {
+  const history = card.history;
+  const currentRow = Array.from(history.rendered.values()).find(row => row.current);
+  const rendered = new Map();
+  for (const turn of history.turns) {
+    const row = history.rendered.get(turn.id) ?? (turn.current ? currentRow : null) ?? {
+      element: node("li", "history-turn"), messages: new Map()
+    };
+    const messages = new Map();
+    for (const item of turn.messages) {
+      let message = row.messages.get(item.id);
+      if (!message && turn.current) {
+        message = Array.from(row.messages.values()).find(previous => previous.fallback && previous.role === item.role
+          && previous.seed === item.text && !Array.from(messages.values()).includes(previous));
+      }
+      message ??= createMessage(card, item.role);
+      message.fallback = item.fallback;
+      const chunked = !!item.more_cursor;
+      const refreshedCursor = chunked && message.sourceCursor !== item.more_cursor;
+      if (message.seed !== item.text || message.chunked !== chunked || (refreshedCursor && message.error)) {
+        message.seed = message.text = item.text;
+        message.chunked = chunked;
+        message.cursor = item.more_cursor || null;
+        message.error = "";
+        message.reloadRequired = false;
+        message.request = null;
+      } else if (refreshedCursor && message.text === message.seed && !message.request) {
+        message.cursor = item.more_cursor;
+      }
+      message.sourceCursor = item.more_cursor;
+      renderMessage(message);
+      messages.set(item.id, message);
+    }
+    keepOrder(row.element, Array.from(messages.values(), message => message.element));
+    row.current = turn.current;
+    row.messages = messages;
+    rendered.set(turn.id, row);
+  }
+  keepOrder(history.list, Array.from(rendered.values(), row => row.element));
+  history.rendered = rendered;
+  history.dirty = false;
+}
+
+function mergeTurns(earlier, later) {
+  const before = new Map(earlier.map(turn => [turn.id, turn]));
+  const after = new Map(later.map(turn => [turn.id, turn]));
+  const earlierCurrent = earlier.find(turn => turn.current);
+  const merged = earlier.filter(turn => !after.has(turn.id));
+  for (const turn of later) {
+    const previous = before.get(turn.id) ?? (turn.current ? earlierCurrent : null);
+    if (!previous) {
+      merged.push(turn);
+      continue;
+    }
+    const ids = new Set(turn.messages.map(message => message.id));
+    const messages = [...previous.messages.filter(message => !ids.has(message.id)), ...turn.messages];
+    const nativeRoles = new Set(messages.filter(message => !message.fallback).map(message => message.role));
+    merged.push({ ...turn, messages: messages.filter(message => !message.fallback || !nativeRoles.has(message.role)) });
+  }
+  const current = later.find(turn => turn.current) ?? earlierCurrent;
+  return current ? [...merged.filter(turn => !turn.current), merged.find(turn => turn.id === current.id)] : merged;
+}
+
+function renderHistory(card, job) {
+  const history = card.history;
+  const currentOutput = history.turns.some(turn => (turn.current || turn.id === job.turn_id)
+    && turn.messages.some(message => message.role === "assistant"));
+  const fallbackOutput = currentOutput ? "" : job.output;
+  const status = history.error || history.notice || (!history.loaded ? "正在读取历史…"
+    : !history.turns.length && !fallbackOutput ? "暂无历史记录。" : "");
+  if (history.status.textContent !== status) history.status.textContent = status;
+  history.status.classList.toggle("error", !!history.error);
+  history.more.hidden = !history.error && !history.cursor;
+  history.more.disabled = !!history.request || !connection.online;
+  history.more.textContent = history.error ? history.nextPageFailed ? "重试加载更早消息" : "重试读取历史" : "加载更早消息";
+  if (history.dirty) updateHistoryTurns(card);
+  const key = JSON.stringify([fallbackOutput, job.error, job.files, card.error]);
+  if (key !== history.resultKey) {
+    history.resultKey = key;
+    history.result.replaceChildren();
+    if (card.error) history.result.append(node("p", "notice error", "详情更新失败。" + card.error));
+    result(history.result, job, fallbackOutput);
+  }
+}
+
+function historyVersion(card) {
+  const turn = card.job.turn_id ?? card.data?.turn_id ?? "";
+  return turn + (card.terminal || !activeStatuses.has(card.job.status) ? ":finished" : ":open");
+}
+
+async function refreshHistory(card, { older = false, retry = false, reload = false } = {}) {
+  const history = card.history;
+  if (!connection.online || history.request || document.hidden || view !== "tasks" || card.detail.hidden || card.tab !== "history") return;
+  const version = historyVersion(card);
+  if (older ? !history.cursor : !reload && history.version === version && !(retry && history.error && !history.nextPageFailed)) return;
+  const epoch = connection.epoch;
+  const request = {};
+  const valid = () => history.request === request && epoch === connection.epoch && cards.get(card.job.id) === card;
+  const args = older ? { job_id: card.job.id, cursor: history.cursor } : { job_id: card.job.id };
+  history.request = request;
+  history.error = "";
+  history.nextPageFailed = false;
+  if (!older) history.version = version;
+  renderDetail(card);
+  try {
+    const page = await call("codex_history", args);
+    if (!valid()) return;
+    if (!Array.isArray(page?.turns)) throw new Error("历史格式无效。");
+    const turns = page.turns.filter(turn => turn?.id && Array.isArray(turn.messages))
+      .map(turn => ({ ...turn, messages: turn.messages.filter(message => message?.id && typeof message.text === "string") }));
+    if (reload && !page.retryable) {
+      history.turns = turns;
+      history.paged = false;
+    } else history.turns = older ? mergeTurns(turns, history.turns) : mergeTurns(history.turns, turns);
+    if (older && turns.some(turn => !turn.current)) history.paged = true;
+    if (older || !history.paged) history.cursor = page.next_cursor || null;
+    history.notice = history.paged && !older ? "" : page.notice || "";
+    if (page.retryable) history.error = page.notice || "暂时无法读取历史。";
+    else history.reloadRequired = false;
+    history.loaded = true;
+    history.dirty = true;
+  } catch (error) {
+    if (valid()) {
+      history.error = "历史读取失败。" + (error.message || String(error));
+      history.reloadRequired = reload || error.code === "history_cursor_expired";
+      history.nextPageFailed = older && !history.reloadRequired;
+    }
+  } finally {
+    if (history.request === request) {
+      history.request = null;
+      if (epoch !== connection.epoch) history.version = null;
+      if (card.tab === "history") renderDetail(card);
+      if (epoch === connection.epoch && cards.get(card.job.id) === card && history.version !== historyVersion(card)) void refreshHistory(card);
+    }
+  }
+}
+
+function runInfo(section, job, showUsage) {
+  if (showUsage) {
+    const usage = node("div", "detail-section usage");
+    const header = node("div", "usage-head");
+    header.append(node("h3", "", "本次调用 Token 用量"));
+    usage.append(header);
+    const tokens = job.token_usage;
+    if (tokens && [tokens.input_tokens, tokens.output_tokens, tokens.total_tokens].every(value => Number.isSafeInteger(value) && value >= 0)) {
+      const total = node("div", "usage-head");
+      total.append(node("span", "muted", "合计"), node("strong", "usage-total", tokenNumber.format(tokens.total_tokens)));
+      header.append(total);
+      const breakdown = node("dl", "usage-breakdown");
+      for (const [label, value] of [["输入", tokens.input_tokens], ["输出", tokens.output_tokens]]) {
+        const item = node("div");
+        item.append(node("dt", "", label), node("dd", "", tokenNumber.format(value)));
+        breakdown.append(item);
+      }
+      usage.append(breakdown);
+    } else usage.append(node("p", "muted", "暂无本次用量"));
+    section.append(usage);
+  }
   const info = node("dl", "run-info detail-section");
   const rows = [
     ["模型", job.model ?? "跟随 Codex 配置"], ["推理强度", job.effort ?? "自动"],
-    ["工作目录", job.cwd, true], ["沙箱", job.sandbox, true], ["Job ID", job.id, true],
+    ["工作目录", job.cwd, true], ["沙箱", job.sandbox, true],
     ["Thread ID", job.thread_id, true], ["Turn ID", job.turn_id, true],
     ["创建", dateAt(job.created_at)?.toLocaleString()], ["开始", dateAt(job.started_at)?.toLocaleString()],
     ["最近 Codex 事件", dateAt(job.last_native_event_at)?.toLocaleString()],
@@ -245,13 +512,16 @@ function renderDetail(card) {
     return;
   }
   card.dirty = false;
-  part.replaceChildren();
   const job = { ...card.data, ...card.job };
-  if (card.tab === "info") runInfo(part, job);
+  if (card.tab === "history") {
+    renderHistory(card, job);
+    return;
+  }
+  part.replaceChildren();
+  if (card.tab === "info") runInfo(part, job, !!card.data && !activeStatuses.has(card.data.status));
   else if (card.error && !card.data) part.append(node("p", "notice error", card.error));
   else if (!card.data) part.append(node("p", "notice", "正在读取详情…"));
   else if (card.tab === "activity") timeline(part, job);
-  else result(part, job);
   if (card.error && card.data) part.prepend(node("p", "notice error", "详情更新失败，显示上次结果。" + card.error));
 }
 
@@ -308,6 +578,7 @@ function renderTasks(data) {
 const connection = new PanelConnection(app, {
   visible: () => !document.hidden,
   wantsPoll: () => view === "tasks",
+  localTimeoutTools: ["codex_history"],
   async readQueue() {
     const version = revision;
     const data = await call("codex_list");
@@ -322,8 +593,11 @@ const connection = new PanelConnection(app, {
         if (card.cancelling) notice("action-notice", "取消结果未确认，恢复后请核对任务状态。", true);
         card.cancelling = false;
         card.pending = false;
+        if (card.history.request) card.history.version = null;
+        card.history.request = null;
       }
       updateCard(card, card.job);
+      if (card.opened && !card.detail.hidden && card.tab === "history") renderDetail(card);
     }
     if (error && settingsOperation === "save") notice("settings-notice", "保存结果未确认，当前保留填写的设置。", true);
     setSettingsOperation(error ? null : settingsOperation);
@@ -334,7 +608,10 @@ const connection = new PanelConnection(app, {
     if (view === "settings") {
       if (recovered) await readSettings();
     } else {
-      for (const card of cards.values()) await refreshDetail(card);
+      for (const card of cards.values()) {
+        await refreshDetail(card);
+        void refreshHistory(card);
+      }
     }
   }
 });
@@ -381,6 +658,20 @@ function setSettingsOperation(operation) {
   $("save-settings").disabled = !connection.online || refreshingModels;
 }
 
+function updateConcurrencyLabel() {
+  const label = $("limit").value + " 个任务";
+  $("limit-value").value = label;
+  $("limit").setAttribute("aria-valuetext", label);
+}
+
+function updateTimeoutValidation() {
+  const timeout = $("default-timeout");
+  const valid = timeout.validity.valid;
+  if (valid) timeout.removeAttribute("aria-invalid");
+  else timeout.setAttribute("aria-invalid", "true");
+  notice("timeout-error", valid ? "" : "请输入 1 至 86,400 之间的整数秒。", true);
+}
+
 async function readSettings() {
   if (!connection.online || settingsOperation || settingsDirty) return;
   const epoch = connection.epoch;
@@ -395,6 +686,9 @@ async function readSettings() {
     setModelOptions(settings.value.model);
     updateEfforts(settings.value.effort);
     $("limit").value = String(settings.value.limit);
+    $("default-timeout").value = String(settings.value.default_timeout_sec ?? 86400);
+    updateConcurrencyLabel();
+    updateTimeoutValidation();
     settingsLoaded = true;
     if (catalog.status === "rejected") notice("settings-notice", "请刷新模型列表。", true);
     else notice("settings-notice");
@@ -436,23 +730,32 @@ $("custom-model").oninput = () => {
   $("custom-model").setCustomValidity("");
   updateEfforts();
 };
+$("limit").oninput = updateConcurrencyLabel;
+$("default-timeout").oninput = updateTimeoutValidation;
+$("default-timeout").oninvalid = event => {
+  event.preventDefault();
+  updateTimeoutValidation();
+  $("default-timeout").focus();
+};
 $("settings-form").oninput = () => {
   settingsDirty = true;
   if (settingsOperation !== "refresh") notice("settings-notice");
 };
-$("settings-form").onsubmit = async event => {
-  event.preventDefault();
+async function saveSettings() {
   if (!connection.online || !settingsLoaded || settingsOperation) return;
   const epoch = connection.epoch;
   const model = modelId();
-  if ($("model").value === custom && !model) {
-    $("custom-model").setCustomValidity("请输入模型 ID。");
-    $("custom-model").reportValidity();
-    return;
-  }
+  $("custom-model").setCustomValidity($("model").value === custom && !model ? "请输入模型 ID。" : "");
+  if (!$("settings-form").reportValidity()) return;
   setSettingsOperation("save");
   try {
-    await call("codex_settings", { settings: { model: model || null, effort: $("effort").value || null, concurrency: Number($("limit").value) } }, true);
+    const settings = {
+      model: model || null,
+      effort: $("effort").value || null,
+      concurrency: $("limit").valueAsNumber,
+      default_timeout_sec: $("default-timeout").valueAsNumber
+    };
+    await call("codex_settings", { settings }, true);
     if ($("model").value === custom) $("custom-model").value = model;
     settingsDirty = false;
     notice("settings-notice", "已保存");
@@ -461,6 +764,15 @@ $("settings-form").onsubmit = async event => {
   } finally {
     if (epoch === connection.epoch) setSettingsOperation(null);
   }
+}
+
+// The host iframe may sandbox native form submission. Save through MCP directly.
+$("save-settings").onclick = () => void saveSettings();
+$("settings-form").onsubmit = event => event.preventDefault();
+$("settings-form").onkeydown = event => {
+  if (event.key !== "Enter" || event.isComposing || !event.target.matches('input:not([type="range"])')) return;
+  event.preventDefault();
+  void saveSettings();
 };
 
 const viewButtons = document.querySelectorAll("#view-nav button");

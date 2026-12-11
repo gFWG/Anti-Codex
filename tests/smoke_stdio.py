@@ -21,15 +21,18 @@ async def smoke(root, data, work):
         tools = {tool.name: tool for tool in (await session.list_tools()).tools}
         assert tools.keys() == {
             "codex_monitor", "codex_run", "codex_result", "codex_cancel",
-            "codex_steer", "codex_list", "codex_settings", "codex_models",
+            "codex_steer", "codex_list", "codex_settings", "codex_models", "codex_history",
         }, tools.keys()
-        assert tools["codex_run"].input_schema["properties"]["timeout_sec"]["default"] == 86400
+        assert tools["codex_run"].input_schema["properties"]["timeout_sec"]["default"] is None
         monitor_meta = tools["codex_monitor"].meta
         assert monitor_meta["com.google.antigravity/ui"]["entrypoints"][0]["type"] == "aux_pane"
+        assert tools["codex_history"].meta["ui"] == {
+            "resourceUri": "ui://codex-worker/monitor.html", "visibility": ["app"],
+        }
         html = await session.read_resource("ui://codex-worker/monitor.html")
         ui = html.contents[0].text
         assert len(ui.encode("utf-8")) < 10 * 1024 * 1024
-        assert all(tool in ui for tool in ("codex_result", "codex_settings", "codex_models"))
+        assert all(tool in ui for tool in ("codex_result", "codex_settings", "codex_models", "codex_history"))
         assert "<!--bundle-->" not in ui and "codex://threads/" not in ui
 
         async def call(name, args=None, chat="A"):
@@ -56,7 +59,7 @@ async def smoke(root, data, work):
             raise AssertionError(f"No running command observed for {job['id']}")
 
         assert (await call("codex_monitor"))["limit"] == 2
-        initial = {"model": None, "effort": None, "limit": 2}
+        initial = {"model": None, "effort": None, "limit": 2, "default_timeout_sec": 86400}
         assert await call("codex_settings") == initial
         assert (await call("codex_models", {"refresh": False})) == {"models": []}
         catalog = (await call("codex_models"))["models"]
@@ -67,10 +70,12 @@ async def smoke(root, data, work):
         supported = {item["reasoningEffort"] for item in chosen["supportedReasoningEfforts"]}
         effort = chosen["defaultReasoningEffort"]
         assert chosen["displayName"] and (not supported or effort in supported), chosen
-        defaults = {"model": model, "effort": effort if supported else None, "concurrency": 1}
+        defaults = {"model": model, "effort": effort if supported else None, "concurrency": 1, "default_timeout_sec": 600}
         assert await call("codex_settings", {"settings": defaults}) == {
-            "model": model, "effort": defaults["effort"], "limit": 1,
+            "model": model, "effort": defaults["effort"], "limit": 1, "default_timeout_sec": 600,
         }
+        assert (await call("codex_list", {"concurrency": 8}))["limit"] == 8
+        assert (await call("codex_list", {"concurrency": 1}))["limit"] == 1
         assert await call("codex_settings", chat="B") == initial
         assert (await call("codex_list"))["limit"] == 1
         assert (await call("codex_list", chat="B")) == {"limit": 2, "jobs": []}
@@ -91,7 +96,23 @@ async def smoke(root, data, work):
         assert reply["thread_id"] == edited["thread_id"] and reply["output"].strip() == nonce, reply["output"]
         print("PASS read-only resume / previous context", flush=True)
 
-        await call("codex_settings", {"settings": {"model": None, "effort": None, "concurrency": 2}})
+        history = await call("codex_history", {"job_id": resumed["id"]})
+        assert [turn["id"] for turn in history["turns"]] == [edited["turn_id"], reply["turn_id"]], history
+        assert any(nonce in message["text"] for message in history["turns"][0]["messages"] if message["role"] == "user")
+        assert any(nonce in message["text"] for message in history["turns"][-1]["messages"] if message["role"] == "assistant")
+        old = await call("codex_history", {"job_id": edited["id"]})
+        assert [turn["id"] for turn in old["turns"]] == [edited["turn_id"]], old
+        foreign = await session.call_tool("codex_history", {"job_id": resumed["id"]},
+                                          meta={"antigravity.google/conversation_id": "B"})
+        assert foreign.is_error
+        for detail in (edited, reply):
+            if detail["token_usage"] is not None:
+                assert all(detail["token_usage"][key] >= 0 for key in ("input_tokens", "output_tokens", "total_tokens"))
+        reported = ["reported" if detail["token_usage"] is not None else "unavailable" for detail in (edited, reply)]
+        print(f"PASS anchored history / turn isolation / token usage (new: {reported[0]}, resumed: {reported[1]})", flush=True)
+
+        await call("codex_settings", {"settings": {"model": None, "effort": None, "concurrency": 2,
+                                                   "default_timeout_sec": 86400}})
         assert await call("codex_settings") == initial
 
         command = "Start-Sleep -Seconds 12" if os.name == "nt" else "sleep 12"

@@ -17,6 +17,20 @@ def event(method, **kwargs):
     return NS(method=method, payload=NS(**kwargs))
 
 
+def token_usage(input_tokens, output_tokens, *, thread_id="actual-thread", turn_id="turn", total_tokens=None):
+    counts = {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": input_tokens + output_tokens if total_tokens is None else total_tokens,
+        "cached_input_tokens": 0,
+        "reasoning_output_tokens": 0,
+    }
+    payload = backend.ThreadTokenUsageUpdatedNotification(
+        thread_id=thread_id, turn_id=turn_id, token_usage={"total": counts, "last": counts},
+    )
+    return NS(method="thread/tokenUsage/updated", payload=payload)
+
+
 class Job:
     prompt = "hello"
     cwd = "C:/work"
@@ -28,6 +42,7 @@ class Job:
     turn = None
     status = "queued"
     output = ""
+    token_usage = None
     def __init__(self):
         self.notes, self.files = [], []
     def note(self, value):
@@ -99,11 +114,40 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_failure_keeps_partial(self):
         job = Job()
-        handle = Handle([event("item/completed", item=item("agentMessage", phase="partial_answer", text="partial")), event("turn/completed", turn=NS(id="turn", status="failed", error=NS(message="failed")))])
+        handle = Handle([
+            token_usage(40, 8),
+            event("item/completed", item=item("agentMessage", phase="partial_answer", text="partial")),
+            event("turn/completed", turn=NS(id="turn", status="failed", error=NS(message="failed"))),
+        ])
         with self.assertRaisesRegex(RuntimeError, "failed"):
             await self.run_with(job, handle)
         self.assertEqual(job.output, "partial")
+        self.assertIsNone(job.token_usage)
         self.assertFalse(handle.interrupted)
+
+    async def test_token_usage_excludes_other_threads_and_turns(self):
+        terminal = event("turn/completed", turn=NS(id="turn", status="completed"))
+        job = Job()
+        await self.run_with(job, Handle([
+            token_usage(40, 8),
+            token_usage(400, 80, thread_id="different-thread"),
+            token_usage(400, 80, turn_id="different-turn"),
+            terminal,
+        ]))
+        self.assertEqual(job.token_usage, {"input_tokens": 40, "output_tokens": 8, "total_tokens": 48})
+
+    async def test_invalidated_token_totals_remain_unavailable(self):
+        terminal = event("turn/completed", turn=NS(id="turn", status="completed"))
+        for incompatible_count in (token_usage(15, 4), token_usage(0, 0, total_tokens=100000)):
+            with self.subTest(incompatible_count=incompatible_count):
+                job = Job()
+                await self.run_with(job, Handle([
+                    token_usage(40, 8),
+                    incompatible_count,
+                    token_usage(50, 10),
+                    terminal,
+                ]))
+                self.assertIsNone(job.token_usage)
 
     async def test_cancel_interrupts_before_close(self):
         job = Job(); handle = Handle(["wait"]); client = Client(handle)

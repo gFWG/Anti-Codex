@@ -2,8 +2,8 @@
 const retryDelays = [1000, 2000, 4000];
 
 export class PanelConnection {
-  constructor(app, { readQueue, onState, onSync, visible, wantsPoll }) {
-    Object.assign(this, { app, readQueue, onState, onSync, visible, wantsPoll });
+  constructor(app, { readQueue, onState, onSync, visible, wantsPoll, localTimeoutTools = [] }) {
+    Object.assign(this, { app, readQueue, onState, onSync, visible, wantsPoll, localTimeoutTools });
     this.epoch = 0;
     this.online = false;
     this.linked = false;
@@ -38,7 +38,7 @@ export class PanelConnection {
           this.linked = false;
           this.offline(error);
           this.closing = this.app.close();
-        } else if (error.code === "REQUEST_TIMEOUT" && this.online) {
+        } else if (error.code === "REQUEST_TIMEOUT" && this.online && !this.localTimeoutTools.includes(name)) {
           this.offline(error);
         }
       }

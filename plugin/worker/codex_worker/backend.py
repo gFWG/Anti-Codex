@@ -6,10 +6,11 @@ import time
 from openai_codex import ApprovalMode, AsyncCodex, Sandbox
 from openai_codex.async_client import AsyncCodexClient
 from openai_codex.errors import JsonRpcError, MethodNotFoundError, TransportClosedError
-from openai_codex.models import UnknownNotification
+from openai_codex.models import ThreadTokenUsageUpdatedNotification, UnknownNotification
 from pydantic import ValidationError
 
 from . import runtime
+from .token_usage import TurnUsage, ZERO_USAGE, observe_resume_usage
 
 OUTPUT_LIMIT = 65536
 INTERRUPT_TIMEOUT = 3.0
@@ -113,8 +114,10 @@ async def _open_thread(job, options):
                 codex = await stack.enter_async_context(runtime.owned_client(client, entry_timeout=RPC_TIMEOUT))
                 async with asyncio.timeout(RPC_TIMEOUT):
                     if job.thread_id:
-                        thread = await codex.thread_resume(job.thread_id, **options)
+                        with observe_resume_usage(codex, job.thread_id) as replay:
+                            thread = await codex.thread_resume(job.thread_id, **options)
                     else:
+                        replay = None
                         thread = await codex.thread_start(**options)
                 break
             except CONNECTION_ERRORS as exc:
@@ -123,7 +126,7 @@ async def _open_thread(job, options):
                     raise RuntimeError("无法连接 Codex 或创建会话，未提交任务。") from exc
         job.thread_id = thread.id
         job.health = "normal"
-        yield thread
+        yield thread, replay
 
 
 async def _read_saved_result(job):
@@ -146,7 +149,7 @@ async def _read_saved_result(job):
     raise RuntimeError("执行结果未确认，可能已有部分变更。请核对工作区和原会话。")
 
 
-async def _receive_turn(job, thread, turn):
+async def _receive_turn(job, thread, turn, usage):
     loop = asyncio.get_running_loop()
     last_event = loop.time()
     last_probe = last_event
@@ -170,7 +173,13 @@ async def _receive_turn(job, thread, turn):
                         job.note(STARTED_LABELS[kind])
                 elif event.method == "item/completed":
                     final_seen = _record_completed_item(job, event.payload.item, final_seen)
-                elif event.method == "turn/completed" and event.payload.turn.id == turn.id:
+                elif isinstance(event.payload, ThreadTokenUsageUpdatedNotification):
+                    if event.payload.thread_id == job.thread_id and event.payload.turn_id == turn.id:
+                        usage.observe(event.payload)
+                elif (event.method == "turn/completed" and event.payload.turn.id == turn.id
+                      and getattr(event.payload, "thread_id", job.thread_id) == job.thread_id):
+                    if _value(event.payload.turn.status) == "completed":
+                        job.token_usage = usage.result()
                     return event.payload.turn
         raise TransportClosedError("Codex turn stream ended before completion")
 
@@ -239,7 +248,7 @@ async def _interrupt(turn):
 async def _execute(job, options):
     probe_timed_out = False
     job.note("正在恢复会话" if job.thread_id else "正在创建会话")
-    async with _open_thread(job, options) as thread:
+    async with _open_thread(job, options) as (thread, replay):
         # The request may already have been accepted even if its reply is lost.
         # All retries in _open_thread end before this single submission.
         try:
@@ -253,8 +262,12 @@ async def _execute(job, options):
         job.turn_id = turn.id
         job.status = "running"
         job.note("任务已开始")
+        if replay is None:
+            baseline = ZERO_USAGE
+        else:
+            baseline = replay.counts if replay.turn_id and replay.turn_id != turn.id else None
         try:
-            result = await _receive_turn(job, thread, turn)
+            result = await _receive_turn(job, thread, turn, TurnUsage(baseline))
         except TimeoutError:
             probe_timed_out = True
             job.health = "checking"

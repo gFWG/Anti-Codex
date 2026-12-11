@@ -17,6 +17,7 @@ MAX_EVENTS = 100
 MAX_FILES = 100
 MAX_OUTPUT = 100_000
 MAX_TIMEOUT_SEC = 86400
+MAX_CONCURRENCY = 8
 STEER_ACK_TIMEOUT = 30
 
 
@@ -57,7 +58,7 @@ def _overlap(a, b):
 class Job:
     id: str
     chat: str
-    prompt: str
+    prompt: str = field(repr=False)
     cwd: str
     title: str
     model: str | None
@@ -66,10 +67,12 @@ class Job:
     timeout_sec: float
     thread_id: str | None
     path_key: str = field(repr=False)
+    initial_prompt: str = field(init=False, repr=False)
     turn_id: str | None = None
     turn: object | None = None
     status: str = "queued"
     output: str = ""
+    token_usage: dict[str, int] | None = None
     error: str | None = None
     events: list = field(default_factory=list)
     files: list = field(default_factory=list)
@@ -88,6 +91,9 @@ class Job:
     done: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     entered: bool = field(default=False, repr=False)
     cancel_reason: str | None = field(default=None, repr=False)
+
+    def __post_init__(self):
+        self.initial_prompt = self.prompt
 
     def note(self, message):
         message = str(message)[:1000]
@@ -136,7 +142,8 @@ class Job:
         if len(output) > MAX_OUTPUT:
             output = output[:MAX_OUTPUT] + "\n[output truncated]"
         return self.summary() | {
-            "output": output, "error": self.error, "events": list(self.events),
+            "output": output, "token_usage": self.token_usage,
+            "error": self.error, "events": list(self.events),
             "files": list(self.files), "events_omitted": self.events_omitted,
             "files_omitted": self.files_omitted,
         }
@@ -147,6 +154,7 @@ class ChatSettings:
     model: str | None = None
     effort: str | None = None
     limit: int = 2
+    default_timeout_sec: int = MAX_TIMEOUT_SEC
 
 
 DEFAULT_SETTINGS = ChatSettings()
@@ -163,7 +171,7 @@ class Manager:
     def _chat(self, chat):
         return _text(chat, "chat", 512, True)
 
-    def _find(self, chat, job_id):
+    def get_job(self, chat, job_id):
         chat = self._chat(chat)
         for job in self.queues.get(chat, []):
             if job.id == job_id:
@@ -188,7 +196,7 @@ class Manager:
             raise ValueError("job queue is full")
         self.queues[old.chat].remove(old)
 
-    def submit(self, chat, *, prompt, cwd, title=None, model=None, effort=None, sandbox="read-only", timeout_sec=MAX_TIMEOUT_SEC, thread_id=None):
+    def submit(self, chat, *, prompt, cwd, title=None, model=None, effort=None, sandbox="read-only", timeout_sec=None, thread_id=None):
         if self.closed:
             raise ValueError("manager is shut down")
         asyncio.get_running_loop()
@@ -204,13 +212,15 @@ class Manager:
         model = _text(model, "model", 200)
         effort = _text(effort, "effort", 100)
         thread_id = _thread_id(thread_id)
+        defaults = self.preferences.get(chat, DEFAULT_SETTINGS)
         if thread_id is None:
-            defaults = self.preferences.get(chat, DEFAULT_SETTINGS)
             model = model if model is not None else defaults.model
             if effort is None and model == defaults.model:
                 effort = defaults.effort
         if sandbox not in ("read-only", "workspace-write"):
             raise ValueError("invalid sandbox")
+        if timeout_sec is None:
+            timeout_sec = defaults.default_timeout_sec
         if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)) or not 1 <= timeout_sec <= MAX_TIMEOUT_SEC:
             raise ValueError(f"timeout_sec must be between 1 and {MAX_TIMEOUT_SEC}")
         if thread_id and any(j.thread_id and _thread_id(j.thread_id) == thread_id and j.chat != chat for jobs in self.queues.values() for j in jobs):
@@ -230,8 +240,11 @@ class Manager:
 
     def _save_settings(self, chat, settings):
         limit = settings.limit
-        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 4:
-            raise ValueError("limit must be an integer from 1 to 4")
+        if type(limit) is not int or not 1 <= limit <= MAX_CONCURRENCY:
+            raise ValueError(f"limit must be an integer from 1 to {MAX_CONCURRENCY}")
+        timeout_sec = settings.default_timeout_sec
+        if type(timeout_sec) is not int or not 1 <= timeout_sec <= MAX_TIMEOUT_SEC:
+            raise ValueError(f"default_timeout_sec must be an integer from 1 to {MAX_TIMEOUT_SEC}")
         self._reserve_chat(chat)
         self.preferences[chat] = settings
         self._schedule()
@@ -240,9 +253,13 @@ class Manager:
         chat = self._chat(chat)
         return asdict(self.preferences.get(chat, DEFAULT_SETTINGS))
 
-    def configure(self, chat, *, model, effort, limit):
+    def configure(self, chat, *, model, effort, limit, default_timeout_sec=None):
         chat = self._chat(chat)
-        settings = ChatSettings(model=_text(model, "model", 200), effort=_text(effort, "effort", 100), limit=limit)
+        previous = self.preferences.get(chat, DEFAULT_SETTINGS)
+        settings = ChatSettings(
+            model=_text(model, "model", 200), effort=_text(effort, "effort", 100), limit=limit,
+            default_timeout_sec=previous.default_timeout_sec if default_timeout_sec is None else default_timeout_sec,
+        )
         self._save_settings(chat, settings)
         return asdict(settings)
 
@@ -322,7 +339,7 @@ class Manager:
             self._schedule()
 
     async def result(self, chat, job_id, wait_sec=0):
-        job = self._find(chat, job_id)
+        job = self.get_job(chat, job_id)
         if isinstance(wait_sec, bool) or not isinstance(wait_sec, (int, float)) or not 0 <= wait_sec <= 60:
             raise ValueError("wait_sec must be between 0 and 60")
         if wait_sec and not job.done.is_set():
@@ -333,13 +350,13 @@ class Manager:
         return job.detail()
 
     async def cancel(self, chat, job_id):
-        job = self._find(chat, job_id)
+        job = self.get_job(chat, job_id)
         self._request_cancel(job, "cancelled")
         await asyncio.shield(job.done.wait())
         return job.summary()
 
     async def steer(self, chat, job_id, instruction):
-        job = self._find(chat, job_id)
+        job = self.get_job(chat, job_id)
         instruction = _text(instruction, "instruction", 100_000, True)
         if job.status != "running" or job.turn is None or job.cancel_reason:
             raise ValueError("job is not running")

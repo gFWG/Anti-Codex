@@ -66,7 +66,8 @@
     .job:is([data-status="running"], [data-status="starting"], [data-status="cancelling"]) { --status-color: var(--accent); }
     .job:is([data-status="completed"], [data-status="succeeded"]) { --status-color: var(--ok); }
     .job:is([data-status="failed"], [data-status="error"], [data-status="timed_out"]) { --status-color: var(--danger); }
-    .duration { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+    .job-meta { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 2px 7px; align-items: baseline; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+    .job-meta code { font-size: inherit; }
     .job-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 5px 9px; padding: 0 12px 10px; }
     .expand, .cancel { border-radius: 6px; font-size: 12px; }
     .expand { display: inline-flex; align-items: center; gap: 4px; padding: 4px 3px; color: var(--accent); border: 0; background: transparent; font-weight: 600; }
@@ -97,11 +98,32 @@
     .files li span { flex: none; color: var(--muted); font-size: 12px; }
     .run-info { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 12px; }
     .run-info dt { color: var(--muted); }
+    .usage { display: grid; gap: 2px; }
+    .usage-head, .usage-breakdown { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; }
+    .usage-head { justify-content: space-between; }
+    .usage-head h3 { color: var(--ink); margin-bottom: 0; }
+    .usage-total { font-size: 16px; font-weight: 650; }
+    .usage-breakdown { gap: 2px 16px; font-size: 12px; }
+    .usage-breakdown div { display: flex; gap: 4px; }
+    .usage-breakdown dt { color: var(--muted); }
+    .usage :is(strong, dd) { font-variant-numeric: tabular-nums; }
+    .history-turns { display: grid; gap: 10px; list-style: none; margin: 0; padding: 0; }
+    .history-turn { display: grid; gap: 8px; min-width: 0; }
+    .history-turn + .history-turn { border-top: 1px solid var(--line); padding-top: 10px; }
+    .history-message { justify-self: start; min-width: 0; max-width: 91%; padding: 6px 9px; border-radius: 8px; background: var(--bg); }
+    .history-message.user { justify-self: end; background: var(--accent-bg); }
+    .message-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+    .history-control { padding: 3px; border: 0; border-radius: 5px; background: transparent; color: var(--accent); font-size: 12px; font-weight: 600; }
+    .history-control:hover:not(:disabled) { background: var(--fill); }
+    .history-more { margin: 0 0 7px; }
+    .message-toggle { display: block; margin: 4px 0 0 -3px; }
+    .message-state { margin-top: 3px; font-size: 12px; }
+    .history-turns:not(:empty) + .history-result:not(:empty) { border-top: 1px solid var(--line); margin-top: 10px; padding-top: 9px; }
     .settings-form { padding: 14px; }
     .settings-form fieldset { display: grid; gap: 12px; min-width: 0; margin: 0; padding: 0; border: 0; }
     .settings-form label, .model-field { display: grid; gap: 5px; min-width: 0; }
     .settings-form label { font-weight: 600; }
-    .settings-form :is(input, select) { width: 100%; min-height: 36px; border: 1px solid var(--line); border-radius: 7px; padding: 6px 8px; background: var(--bg); font-weight: 400; }
+    .settings-form :is(input:not([type="range"]), select) { width: 100%; min-height: 36px; border: 1px solid var(--line); border-radius: 7px; padding: 6px 8px; background: var(--bg); font-weight: 400; }
     .model-row { display: grid; grid-template-columns: minmax(0, 1fr) 36px; gap: 7px; }
     .model-refresh { display: grid; place-items: center; border: 1px solid var(--line); border-radius: 7px; padding: 0; background: var(--bg); color: var(--accent); }
     .model-refresh:hover:not(:disabled) { background: var(--accent-bg); }
@@ -110,6 +132,15 @@
       @keyframes spin { to { transform: rotate(1turn); } }
     }
     .settings-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, .85fr); gap: 10px; }
+    .timeout-field { display: grid; align-content: start; gap: 5px; min-width: 0; }
+    .timeout-row { display: grid; grid-template-columns: minmax(0, 1fr) max-content; align-items: center; gap: 6px; color: var(--muted); }
+    .timeout-row input { color: var(--ink); font-variant-numeric: tabular-nums; }
+    .settings-form input[aria-invalid="true"] { border-color: var(--danger); }
+    .limit-field { display: grid; gap: 4px; min-width: 0; }
+    .limit-head, .limit-labels { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+    .limit-field input { width: 100%; margin: 0; accent-color: var(--action); }
+    .limit-field output { color: var(--accent); font-weight: 600; font-variant-numeric: tabular-nums; }
+    .limit-labels { color: var(--muted); font-size: 11px; }
     .settings-footer { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
     .save { border: 0; border-radius: 7px; padding: 7px 11px; background: var(--action); color: var(--action-ink); font-weight: 650; }
     .save:hover:not(:disabled) { filter: brightness(.92); }
@@ -159,12 +190,25 @@
             <label for="effort">默认推理强度
               <select id="effort"><option value="">自动</option></select>
             </label>
-            <label for="limit">并发数
-              <select id="limit"><option value="1">1 个任务</option><option value="2" selected>2 个任务</option><option value="3">3 个任务</option><option value="4">4 个任务</option></select>
-            </label>
+            <div class="timeout-field">
+              <label for="default-timeout">运行时长上限</label>
+              <div class="timeout-row">
+                <input id="default-timeout" type="number" inputmode="numeric" min="1" max="86400" step="1" value="86400" required aria-describedby="timeout-unit timeout-error">
+                <span id="timeout-unit">秒</span>
+              </div>
+            </div>
+          </div>
+          <p id="timeout-error" class="settings-message error" role="alert"></p>
+          <div class="limit-field">
+            <div class="limit-head">
+              <label for="limit">并发数</label>
+              <output id="limit-value" for="limit" aria-hidden="true">2 个任务</output>
+            </div>
+            <input id="limit" type="range" min="1" max="8" step="1" value="2" aria-valuetext="2 个任务">
+            <div class="limit-labels" aria-hidden="true"><span>1</span><span>8</span></div>
           </div>
           <div class="settings-footer">
-            <button id="save-settings" class="save" type="submit">保存设置</button>
+            <button id="save-settings" class="save" type="button">保存设置</button>
             <span id="settings-notice" class="settings-message" role="status"></span>
           </div>
         </fieldset>
@@ -176,7 +220,7 @@
       <div class="job-head">
         <h2 class="job-title"></h2>
         <span class="status"></span>
-        <span class="duration"></span>
+        <div class="job-meta"><span>Job ID <code class="job-id"></code></span><span class="duration-divider" aria-hidden="true" hidden>·</span><span class="duration" hidden></span></div>
       </div>
       <p class="health" hidden></p>
       <div class="job-actions">
@@ -186,12 +230,17 @@
       <div class="detail" hidden>
         <nav class="detail-nav" aria-label="详情分区">
           <button type="button" data-detail="activity" aria-pressed="true">活动</button>
-          <button type="button" data-detail="result" aria-pressed="false">结果</button>
+          <button type="button" data-detail="history" aria-pressed="false">历史</button>
           <button type="button" data-detail="info" aria-pressed="false">运行信息</button>
         </nav>
         <div class="detail-content">
           <section data-part="activity" aria-label="活动时间轴"></section>
-          <section data-part="result" aria-label="结果" hidden></section>
+          <section data-part="history" aria-label="历史" hidden>
+            <p class="notice history-notice" role="status"></p>
+            <button type="button" class="history-control history-more" hidden>加载更早消息</button>
+            <ol class="history-turns"></ol>
+            <div class="history-result"></div>
+          </section>
           <section data-part="info" aria-label="运行信息" hidden></section>
         </div>
       </div>

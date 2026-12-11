@@ -15,7 +15,7 @@ Omit `model` and `effort` for the chat defaults on new threads. To continue a fi
 
 ## Follow the job
 
-- Use the returned Job ID with `codex_result`. Set `wait_sec` to wait up to 60 seconds per read. Jobs have a separate hard deadline (default 24 hours). A quiet, responsive job can keep running. Retry interrupted reads with the same Job ID.
+- Use the returned Job ID with `codex_result`. Set `wait_sec` to wait up to 60 seconds per read. The chat's runtime limit starts at dispatch and is initially 24 hours. Set `timeout_sec` to override it for one job. A quiet, responsive job can keep running. Retry interrupted reads with the same Job ID.
 - If a submission reply is lost, check `codex_list` before taking further action. If the outcome is unconfirmed, inspect the original thread and workspace before deciding with the user whether to continue. Check the output, error and reported changes even when the turn completes.
 - Use `codex_steer` for a running turn and `codex_cancel` for a queued or active job.
-- Use `codex_list` for a queue summary. Its optional `concurrency` sets the chat limit (1–4, default 2). Open `codex_monitor` when the user asks to see the queue. The panel also supports model refresh and chat settings.
+- Use `codex_list` for a queue summary. Its optional `concurrency` sets the chat limit (1–8, default 2). Open `codex_monitor` when the user asks to see the queue. The panel also supports conversation history, model refresh and chat settings.

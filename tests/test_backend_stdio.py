@@ -8,6 +8,22 @@ import sys
 
 THREAD_ID = "11111111-1111-4111-8111-111111111111"
 TURN_ID = "22222222-2222-4222-8222-222222222222"
+PREVIOUS_TURN_ID = "33333333-3333-4333-8333-333333333333"
+
+
+def usage_event(thread_id, turn_id, input_tokens, output_tokens):
+    counts = {
+        "inputTokens": input_tokens, "outputTokens": output_tokens,
+        "totalTokens": input_tokens + output_tokens,
+        "cachedInputTokens": 0, "reasoningOutputTokens": 0,
+    }
+    return {
+        "method": "thread/tokenUsage/updated",
+        "params": {
+            "threadId": thread_id, "turnId": turn_id,
+            "tokenUsage": {"total": counts, "last": counts},
+        },
+    }
 
 
 def serve(scenario, work):
@@ -22,23 +38,40 @@ def serve(scenario, work):
     for line in sys.stdin:
         request = json.loads(line)
         method = request["method"]
+        notifications = []
         with (work / "requests.txt").open("a", encoding="utf-8") as log:
             print(method, file=log)
         if "id" not in request:
             continue
         if method == "initialize":
             result = {"userAgent": "stdio-test/0.175.0"}
-        elif method == "thread/start":
+        elif method in ("thread/start", "thread/resume"):
             result = {
                 "thread": thread, "model": "test", "modelProvider": "test", "cwd": str(work),
                 "approvalPolicy": "never", "approvalsReviewer": "user", "sandbox": {"type": "readOnly"},
             }
+            if method == "thread/resume" and scenario == "resume-usage":
+                notifications = [usage_event(THREAD_ID, PREVIOUS_TURN_ID, 100, 20)]
+            elif method == "thread/resume" and scenario == "resume-no-baseline":
+                notifications = [usage_event("different-thread", PREVIOUS_TURN_ID, 100, 20)]
         elif method == "turn/start":
             if scenario == "lost-ack":
                 return
             if scenario == "silent-start":
                 continue
             result = {"turn": turn}
+            if scenario in {"fresh-usage", "recorded", "resume-usage", "resume-no-baseline"}:
+                base_input, base_output = (100, 20) if scenario.startswith("resume-") else (0, 0)
+                notifications = [
+                    usage_event(THREAD_ID, TURN_ID, base_input + 20, base_output + 4),
+                    usage_event(THREAD_ID, TURN_ID, base_input + 30, base_output + 8),
+                    usage_event(THREAD_ID, TURN_ID, base_input + 30, base_output + 8),
+                ]
+                if scenario != "recorded":
+                    notifications.append({
+                        "method": "turn/completed",
+                        "params": {"threadId": THREAD_ID, "turn": {**turn, "status": "completed"}},
+                    })
         elif method == "thread/read":
             assert request["params"]["threadId"] == THREAD_ID
             if request["params"].get("includeTurns"):
@@ -63,7 +96,10 @@ def serve(scenario, work):
             result = {"turnId": TURN_ID}
         else:
             raise AssertionError(f"unexpected method: {method}")
-        print(json.dumps({"id": request["id"], "result": result}), flush=True)
+        # The native resume replay follows the response on the same connection.
+        messages = [{"id": request["id"], "result": result}, *notifications]
+        sys.stdout.write("".join(json.dumps(message) + "\n" for message in messages))
+        sys.stdout.flush()
 
 
 if __name__ == "__main__":
@@ -132,12 +168,33 @@ async def test_transport_recovery_never_repeats_a_turn(worker, tmp_path, scenari
     assert detail["turn_id"] == (None if scenario in {"lost-ack", "silent-start"} else TURN_ID)
     if expected == "completed":
         assert detail["output"] == "restored"
+    assert detail["token_usage"] is None
     calls = (tmp_path / "requests.txt").read_text(encoding="utf-8").splitlines()
     assert calls.count("turn/start") == 1
     assert calls.count("thread/start") == 1
     assert len(children) >= (2 if scenario in {"recorded", "incomplete", "unresponsive"} else 1)
     assert all(child.poll() is not None for child in children)
     assert not manager.active
+
+
+@pytest.mark.parametrize(("scenario", "expected"), [
+    ("fresh-usage", {"input_tokens": 30, "output_tokens": 8, "total_tokens": 38}),
+    ("resume-usage", {"input_tokens": 30, "output_tokens": 8, "total_tokens": 38}),
+    ("resume-no-baseline", None),
+])
+async def test_token_usage_follows_the_original_turn(worker, tmp_path, scenario, expected):
+    manager, children = worker
+    is_resume = scenario.startswith("resume-")
+    job = manager.submit("chat", cwd=str(tmp_path), prompt="count tokens",
+                         thread_id=THREAD_ID if is_resume else None)
+    detail = await manager.result("chat", job["id"], wait_sec=5)
+    assert detail["status"] == "completed", detail
+    assert detail["token_usage"] == expected
+    calls = (tmp_path / "requests.txt").read_text(encoding="utf-8").splitlines()
+    assert calls.count("turn/start") == 1
+    assert calls.count("thread/resume" if is_resume else "thread/start") == 1
+    assert "thread/read" not in calls
+    assert len(children) == 1 and children[0].poll() is not None
 
 
 @pytest.mark.parametrize("scenario", ["malformed"])

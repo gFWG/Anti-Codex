@@ -129,3 +129,19 @@ test("a closed transport error without onclose triggers a new handshake", async 
   assert.equal(connection.online, true);
   assert.equal(handshakes, 2);
 });
+
+test("a history timeout leaves the connection usable and other timeouts still trigger recovery", async t => {
+  const app = {
+    async connect() {},
+    async callServerTool({ name }) {
+      if (name !== "codex_list") throw Object.assign(new Error("request timed out"), { code: "REQUEST_TIMEOUT" });
+      return {};
+    },
+  };
+  const { connection } = setup(t, app, { localTimeoutTools: ["codex_history"] });
+  await connection.sync();
+  await assert.rejects(connection.call("codex_history", {}), { code: "REQUEST_TIMEOUT" });
+  assert.equal(connection.online, true);
+  await assert.rejects(connection.call("codex_result", {}), { code: "REQUEST_TIMEOUT" });
+  assert.equal(connection.online, false);
+});

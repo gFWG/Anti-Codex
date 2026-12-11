@@ -9,12 +9,14 @@ import anyio
 from mcp.server import MCPServer
 from mcp.server.apps import Apps
 from mcp.server.mcpserver.context import Context
+from mcp.types import CallToolResult, TextContent
 from openai_codex.generated.v2_all import ReasoningEffort
 from pydantic import BaseModel, ConfigDict, Field
 
 from .backend import run_job
 from .catalog import ModelCatalog
-from .jobs import MAX_JOBS, MAX_TIMEOUT_SEC, Manager
+from .history import HistoryCursorExpired, read_history
+from .jobs import MAX_CONCURRENCY, MAX_JOBS, MAX_TIMEOUT_SEC, Manager
 
 
 manager = Manager(run_job)
@@ -26,7 +28,8 @@ class SettingsInput(BaseModel):
 
     model: Annotated[str, Field(min_length=1, max_length=200)] | None
     effort: ReasoningEffort | None
-    concurrency: Annotated[int, Field(ge=1, le=4, strict=True)]
+    concurrency: Annotated[int, Field(ge=1, le=MAX_CONCURRENCY, strict=True)]
+    default_timeout_sec: Annotated[int, Field(ge=1, le=MAX_TIMEOUT_SEC, strict=True)] | None = None
 
 
 def chat_id(ctx: Context) -> str:
@@ -67,6 +70,28 @@ async def codex_monitor(ctx: Context) -> dict:
     return manager.list(chat_id(ctx))
 
 
+@apps.tool(resource_uri=uri, visibility=["app"])
+async def codex_history(ctx: Context, job_id: str, cursor: Annotated[str, Field(max_length=4096)] | None = None) -> CallToolResult:
+    """Read a page of this job's conversation up to its turn, or continue a long message."""
+    try:
+        chat = chat_id(ctx).strip()
+        data = await read_history(chat, manager.get_job(chat, job_id), cursor)
+    except HistoryCursorExpired as exc:
+        return CallToolResult(
+            content=[TextContent(type="text", text=str(exc))], is_error=True,
+            structured_content={"code": "history_cursor_expired"},
+        )
+    except ValueError as exc:
+        return CallToolResult(content=[TextContent(type="text", text=str(exc))], is_error=True)
+    if "turns" in data:
+        summary = f"Conversation history: {len(data['turns'])} turn(s) on this page."
+    else:
+        summary = "Loaded a continuation of the conversation message."
+    if data.get("notice"):
+        summary += " " + data["notice"]
+    return CallToolResult(content=[TextContent(type="text", text=summary)], structured_content=data)
+
+
 mcp = MCPServer("Codex Worker", lifespan=lifespan, extensions=[apps])
 
 
@@ -79,12 +104,13 @@ async def codex_run(
     model: str | None = None,
     effort: ReasoningEffort | None = None,
     sandbox: Literal["read-only", "workspace-write"] = "read-only",
-    timeout_sec: Annotated[int, Field(ge=1, le=MAX_TIMEOUT_SEC)] = MAX_TIMEOUT_SEC,
+    timeout_sec: Annotated[int, Field(ge=1, le=MAX_TIMEOUT_SEC)] | None = None,
     thread_id: str | None = None,
 ) -> dict:
     """Queue a Codex task and return its Job ID immediately. Opt into workspace-write for edits.
     New tasks use this chat's model and effort defaults when applicable. Pass a native
-    thread_id to continue a previous session. Timeout is a hard limit from dispatch (default 24 hours).
+    thread_id to continue a previous session. Timeout is a hard limit from dispatch.
+    Omit timeout_sec to use the chat default, initially 24 hours.
     """
     return manager.submit(
         chat_id(ctx), prompt=prompt, cwd=cwd, title=title, model=model,
@@ -94,7 +120,7 @@ async def codex_run(
 
 
 @mcp.tool()
-async def codex_list(ctx: Context, concurrency: Annotated[int, Field(ge=1, le=4)] | None = None) -> dict:
+async def codex_list(ctx: Context, concurrency: Annotated[int, Field(ge=1, le=MAX_CONCURRENCY, strict=True)] | None = None) -> dict:
     """List compact job summaries. Optionally set this chat's concurrency (default 2)."""
     return manager.list(chat_id(ctx), limit=concurrency)
 
@@ -106,7 +132,7 @@ async def codex_settings(ctx: Context, settings: SettingsInput | None = None) ->
     if settings is None:
         return manager.settings(chat)
     return manager.configure(chat, model=settings.model, effort=settings.effort.value if settings.effort else None,
-                             limit=settings.concurrency)
+                             limit=settings.concurrency, default_timeout_sec=settings.default_timeout_sec)
 
 
 @mcp.tool()

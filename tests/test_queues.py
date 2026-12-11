@@ -32,6 +32,36 @@ async def test_slots_fifo_and_independent_chats(tmp_path):
     await m.shutdown()
 
 
+async def test_eight_slots_and_lowering_concurrency_keep_running_jobs(tmp_path):
+    gates = {str(index): asyncio.Event() for index in range(9)}
+
+    async def runner(job):
+        job.status = "running"
+        await gates[job.prompt].wait()
+
+    manager = Manager(runner)
+    try:
+        assert manager.list("chat", limit=8)["limit"] == 8
+        jobs = [manager.submit("chat", prompt=str(index), title=f"Task {index}", cwd=str(tmp_path)) for index in range(9)]
+        await asyncio.sleep(0)
+        assert [job["status"] for job in manager.list("chat")["jobs"]] == ["running"] * 8 + ["queued"]
+        for invalid in (0, 9, True, 2.5):
+            with pytest.raises(ValueError, match="integer from 1 to 8"):
+                manager.list("chat", limit=invalid)
+        manager.configure("chat", model=None, effort=None, limit=1)
+        assert len(manager.active) == 8
+        gates["0"].set()
+        assert (await manager.result("chat", jobs[0]["id"], 1))["status"] == "completed"
+        assert manager.get_job("chat", jobs[8]["id"]).status == "queued"
+        for index in range(1, 8):
+            gates[str(index)].set()
+        await asyncio.gather(*(manager.result("chat", job["id"], 1) for job in jobs[1:8]))
+        await asyncio.sleep(0)
+        assert manager.get_job("chat", jobs[8]["id"]).status == "running"
+    finally:
+        await manager.shutdown()
+
+
 async def test_write_overlap_thread_lock_and_cleanup(tmp_path):
     left, right = tmp_path / "left", tmp_path / "right"
     for worktree in (left, right):
@@ -85,7 +115,7 @@ async def test_cancel_startup_exception_and_validation(tmp_path):
     with pytest.raises(ValueError):
         m.submit("a", prompt="x", cwd="relative")
     with pytest.raises(ValueError):
-        m.list("a", 5)
+        m.list("a", 9)
     await m.shutdown()
 
 
@@ -205,7 +235,7 @@ async def test_timeout_and_caller_cancellation_do_not_interrupt_cleanup(tmp_path
     waiter.cancel()
     with pytest.raises(asyncio.CancelledError):
         await waiter
-    assert not m._find("a", job["id"]).done.is_set()
+    assert not m.get_job("a", job["id"]).done.is_set()
     release.set()
     detail = await m.result("a", job["id"], 1)
     assert detail["status"] == "timed_out"
@@ -279,7 +309,7 @@ async def test_steer_lost_ack_is_not_replayed_or_left_pending(tmp_path, monkeypa
         await manager.steer("chat", job_id, "again")
     assert sent == ["once"]
     await manager.shutdown()
-    assert manager._find("chat", job_id).pending_steer is None
+    assert manager.get_job("chat", job_id).pending_steer is None
 
 async def test_git_sibling_workspaces_and_prompt_preserved(tmp_path):
     repo = tmp_path / "repo"
