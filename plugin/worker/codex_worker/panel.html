@@ -3,104 +3,195 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Codex 任务</title>
+  <title>Codex Worker</title>
   <style>
     :root {
       color-scheme: light dark;
-      font: 13px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
-      color: var(--color-text-primary, CanvasText);
-      background: var(--color-background-primary, Canvas);
+      font: 13px/1.55 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+      --bg: var(--color-background-primary, light-dark(#f6f7fa, #16171c));
+      --surface: var(--color-background-secondary, light-dark(#fff, #1e2027));
+      --fill: var(--color-background-tertiary, light-dark(#eaedf3, #292c36));
+      --line: var(--color-border-secondary, var(--color-border-primary, light-dark(#dce0e9, #343743)));
+      --ink: var(--color-text-primary, light-dark(#202634, #f2f3f7));
+      --muted: var(--color-text-secondary, light-dark(#515c70, #acb3c2));
+      --accent: var(--color-text-info, light-dark(#284db2, #a9bdff));
+      --accent-bg: color-mix(in srgb, var(--accent) 13%, var(--surface));
+      --ok: var(--color-text-success, light-dark(#176044, #9ae4bc));
+      --danger: var(--color-text-danger, light-dark(#982c27, #ffaaa4));
+      --action: light-dark(#3055c0, #b0c2ff);
+      --action-ink: light-dark(#fff, #172449);
+      color: var(--ink);
+      background: var(--bg);
     }
     * { box-sizing: border-box; }
-    body { margin: 0; }
-    button, select {
-      font: inherit;
-      color: inherit;
-      border: 1px solid var(--color-border-secondary, var(--color-border-primary, #8886));
-      background: var(--color-background-secondary, transparent);
-      border-radius: 7px;
-      padding: 5px 9px;
-    }
+    [hidden] { display: none !important; }
+    body, h1, h2, h3, p, pre, dl, dd { margin: 0; }
+    button, input, select { font: inherit; color: inherit; min-width: 0; }
     button { cursor: pointer; }
-    button:hover { background: var(--color-background-tertiary, #8882); }
-    button:focus-visible, select:focus-visible, summary:focus-visible {
-      outline: 2px solid var(--color-text-info, #668bc2);
-      outline-offset: 2px;
-    }
     button:disabled { opacity: .55; cursor: default; }
-    .wrap { max-width: 680px; margin: auto; padding: 18px 16px 28px; }
-    header { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-    h1 { font-size: 18px; line-height: 1.3; letter-spacing: -.02em; margin: 0; }
-    header label { display: flex; align-items: center; gap: 7px; color: var(--color-text-secondary, GrayText); }
-    header select { min-width: 48px; }
-    #sync { font-size: 11px; color: var(--color-text-secondary, GrayText); margin: 8px 0 12px; }
-    #notice { color: var(--color-text-danger, #c35b55); overflow-wrap: anywhere; }
-    #notice:empty { display: none; }
-    .empty {
-      padding: 32px 14px;
-      text-align: center;
-      border: 1px dashed var(--color-border-secondary, #8886);
-      border-radius: 12px;
-      color: var(--color-text-secondary, GrayText);
-    }
-    .job {
-      border: 1px solid var(--color-border-secondary, var(--color-border-primary, #8885));
-      border-radius: 12px;
-      margin: 9px 0;
-      background: var(--color-background-secondary, transparent);
-      overflow: hidden;
-    }
-    .job-head { padding: 13px 13px 10px; }
-    .top { display: flex; gap: 8px; align-items: flex-start; justify-content: space-between; }
-    .title { font-weight: 650; font-size: 14px; overflow-wrap: anywhere; }
+    :is(button, input, select):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    svg { width: 16px; height: 16px; flex: 0 0 16px; }
+    header { display: flex; align-items: center; gap: 10px; padding: 14px 16px 10px; background: var(--surface); }
+    h1 { font-size: 17px; font-weight: 650; letter-spacing: -.025em; }
+    .mark { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 7px; background: var(--accent-bg); color: var(--accent); }
+    .view-nav { display: flex; gap: 15px; padding: 0 16px; border-bottom: 1px solid var(--line); background: var(--surface); }
+    .view-nav button { padding: 8px 6px 9px; border: 0; border-bottom: 2px solid transparent; margin-bottom: -1px; background: transparent; color: var(--muted); }
+    .view-nav button[aria-pressed="true"] { color: var(--accent); border-bottom-color: var(--accent); font-weight: 650; }
+    main { max-width: 680px; margin: auto; padding: 12px; }
+    .notice, .settings-message { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+    .notice { display: block; margin-bottom: 8px; }
+    .notice:empty, .settings-message:empty { display: none; }
+    .error { color: var(--danger); }
+    .jobs { display: grid; gap: 10px; }
+    .job, .settings-form { min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }
+    .empty { padding: 22px 12px; text-align: center; color: var(--muted); }
+    .job-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 3px 10px; padding: 12px 12px 7px; }
+    .job-title { font-size: 14px; font-weight: 650; overflow-wrap: anywhere; }
+    .job { --status-color: var(--muted); }
     .status {
-      white-space: nowrap;
-      font-size: 11px;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 7px;
       border-radius: 20px;
-      padding: 2px 8px;
-      background: var(--color-background-tertiary, #8882);
-      color: var(--color-text-secondary, GrayText);
+      white-space: nowrap;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--status-color);
+      background: color-mix(in srgb, var(--status-color) 13%, var(--surface));
     }
-    .status.running, .status.starting, .status.cancelling { color: var(--color-text-info, #5485c4); background: #688db322; }
-    .status.completed, .status.succeeded { color: var(--color-text-success, #4b966f); background: #63a77a22; }
-    .status.failed, .status.error, .status.cancelled, .status.canceled, .status.timed_out { color: var(--color-text-danger, #c35b55); background: #c76e6522; }
-    .id, .meta, .event { color: var(--color-text-secondary, GrayText); font-size: 12px; overflow-wrap: anywhere; }
-    .id { margin-top: 2px; font-family: ui-monospace, monospace; }
-    .event { margin-top: 9px; }
-    .meta { margin-top: 4px; }
-    details { border-top: 1px solid var(--color-border-secondary, #8884); }
-    summary { padding: 9px 13px; cursor: pointer; color: var(--color-text-secondary, GrayText); font-size: 12px; }
-    details[open] summary { border-bottom: 1px solid var(--color-border-secondary, #8883); }
-    .detail { padding: 11px 13px; }
-    .detail h3 { font-size: 11px; color: var(--color-text-secondary, GrayText); margin: 13px 0 5px; }
-    .detail p { margin: 4px 0; overflow-wrap: anywhere; }
-    .detail pre {
-      font: 12px/1.5 ui-monospace, monospace;
-      white-space: pre-wrap;
-      overflow-wrap: anywhere;
-      max-height: 250px;
-      overflow: auto;
-      margin: 5px 0;
+    .status::before { content: ""; width: 6px; height: 6px; flex: 0 0 6px; border-radius: 50%; background: currentColor; }
+    .job:is([data-status="running"], [data-status="starting"], [data-status="cancelling"]) { --status-color: var(--accent); }
+    .job:is([data-status="completed"], [data-status="succeeded"]) { --status-color: var(--ok); }
+    .job:is([data-status="failed"], [data-status="error"], [data-status="timed_out"]) { --status-color: var(--danger); }
+    .duration { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+    .job-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 5px 9px; padding: 0 12px 10px; }
+    .expand, .cancel { border-radius: 6px; font-size: 12px; }
+    .expand { display: inline-flex; align-items: center; gap: 4px; padding: 4px 3px; color: var(--accent); border: 0; background: transparent; font-weight: 600; }
+    .expand[aria-expanded="true"] svg { transform: rotate(180deg); }
+    .cancel { padding: 4px 8px; border: 1px solid var(--line); background: var(--surface); }
+    :is(.expand, .cancel):hover { background: var(--fill); }
+    .detail { border-top: 1px solid var(--line); }
+    .detail-nav { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px; margin: 10px 12px 0; padding: 3px; border-radius: 8px; background: var(--bg); }
+    .detail-nav button { padding: 5px 4px; border: 1px solid transparent; border-radius: 5px; background: transparent; color: var(--muted); font-size: 12px; }
+    .detail-nav button[aria-pressed="true"] { background: var(--surface); color: var(--ink); border-color: var(--line); font-weight: 650; }
+    .detail-content { padding: 11px 14px 14px; overflow-wrap: anywhere; }
+    .timeline { list-style: none; margin: 0; padding: 0; }
+    .timeline li { display: grid; grid-template-columns: minmax(58px, max-content) 12px minmax(0, 1fr); gap: 7px; }
+    .timeline li:not(:last-child) { min-height: 29px; }
+    .timeline time { padding-top: 1px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+    .track { position: relative; }
+    .track::before { position: absolute; top: 6px; left: 2px; content: ""; width: 8px; height: 8px; border: 2px solid var(--muted); border-radius: 50%; background: var(--surface); }
+    .timeline li:not(:last-child) .track::after { position: absolute; top: 14px; bottom: -6px; left: 5.5px; content: ""; width: 1px; background: var(--line); }
+    .timeline li:last-child .track::before { border-color: var(--status-color); background: var(--status-color); }
+    .timeline li:last-child .event { font-weight: 650; }
+    .detail-section + .detail-section { border-top: 1px solid var(--line); margin-top: 10px; padding-top: 9px; }
+    .detail-section h3 { color: var(--muted); font-size: 12px; margin-bottom: 4px; }
+    .detail-section pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 250px; overflow: auto; }
+    .detail-section code, .detail-section pre { font: 12px/1.55 ui-monospace, Consolas, monospace; }
+    .detail-section .muted { color: var(--muted); font-size: 12px; }
+    .files { list-style: none; display: grid; gap: 5px; margin: 0; padding: 0; }
+    .files li { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+    .files li span { flex: none; color: var(--muted); font-size: 12px; }
+    .run-info { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 12px; }
+    .run-info dt { color: var(--muted); }
+    .settings-form { padding: 14px; }
+    .settings-form fieldset { display: grid; gap: 12px; min-width: 0; margin: 0; padding: 0; border: 0; }
+    .settings-form label, .model-field { display: grid; gap: 5px; min-width: 0; }
+    .settings-form label { font-weight: 600; }
+    .settings-form :is(input, select) { width: 100%; min-height: 36px; border: 1px solid var(--line); border-radius: 7px; padding: 6px 8px; background: var(--bg); font-weight: 400; }
+    .model-row { display: grid; grid-template-columns: minmax(0, 1fr) 36px; gap: 7px; }
+    .model-refresh { display: grid; place-items: center; border: 1px solid var(--line); border-radius: 7px; padding: 0; background: var(--bg); color: var(--accent); }
+    .model-refresh:hover:not(:disabled) { background: var(--accent-bg); }
+    @media (prefers-reduced-motion: no-preference) {
+      .model-refresh[aria-busy="true"] svg { animation: spin .65s linear infinite; }
+      @keyframes spin { to { transform: rotate(1turn); } }
     }
-    .actions { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 12px; }
-    .fallback { margin-top: 10px; padding: 8px; border-radius: 7px; background: var(--color-background-tertiary, #8882); }
-    .fallback code { display: block; overflow-wrap: anywhere; user-select: all; margin: 5px 0; }
+    .settings-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, .85fr); gap: 10px; }
+    .settings-footer { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+    .save { border: 0; border-radius: 7px; padding: 7px 11px; background: var(--action); color: var(--action-ink); font-weight: 650; }
+    .save:hover:not(:disabled) { filter: brightness(.92); }
+    @media (pointer: coarse) {
+      :is(button, input, select) { min-height: 44px; }
+      :is(input, select) { font-size: 16px; }
+      .model-row { grid-template-columns: minmax(0, 1fr) 44px; }
+    }
   </style>
 </head>
 <body>
-  <div class="wrap">
-    <header>
-      <h1>Codex 任务</h1>
-      <label for="limit">并发数
-        <select id="limit" disabled aria-label="当前对话的并发数">
-          <option>1</option><option>2</option><option>3</option><option>4</option>
-        </select>
-      </label>
-    </header>
-    <div id="sync" aria-live="polite">正在连接…</div>
-    <p id="notice" role="status"></p>
-    <main id="jobs" aria-label="任务列表"></main>
-  </div>
+  <header>
+    <span class="mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 9 5-9 5-9-5 9-5Zm9 9-9 5-9-5m18 4-9 5-9-5"/></svg></span>
+    <h1>Codex Worker</h1>
+  </header>
+  <nav id="view-nav" class="view-nav" aria-label="侧栏视图">
+    <button type="button" data-view="tasks" aria-controls="tasks" aria-pressed="true">任务</button>
+    <button type="button" data-view="settings" aria-controls="settings" aria-pressed="false">设置</button>
+  </nav>
+  <main>
+    <section id="tasks" aria-label="任务">
+      <p id="task-notice" class="notice" role="status">正在连接…</p>
+      <p id="action-notice" class="notice" role="alert"></p>
+      <div id="jobs" class="jobs"></div>
+    </section>
+    <section id="settings" aria-label="设置" hidden>
+      <form id="settings-form" class="settings-form">
+        <fieldset id="settings-fields" disabled>
+          <div class="model-field">
+            <label for="model">默认模型</label>
+            <div class="model-row">
+              <select id="model" aria-controls="custom-model-field">
+                <option value="">跟随 Codex 配置</option>
+                <option value=":custom">自定义模型…</option>
+              </select>
+              <button id="model-refresh" class="model-refresh" type="button" aria-label="刷新模型列表" title="刷新模型列表">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7a9 9 0 0 0-15-2L2 8m0-5v5h5m15 8-3 3a9 9 0 0 1-15-2m18 4v-5h-5"/></svg>
+              </button>
+            </div>
+          </div>
+          <label id="custom-model-field" hidden>模型 ID
+            <input id="custom-model" type="text" maxlength="200" placeholder="输入模型 ID" autocomplete="off" spellcheck="false" disabled>
+          </label>
+          <div class="settings-fields">
+            <label for="effort">默认推理强度
+              <select id="effort"><option value="">自动</option></select>
+            </label>
+            <label for="limit">并发数
+              <select id="limit"><option value="1">1 个任务</option><option value="2" selected>2 个任务</option><option value="3">3 个任务</option><option value="4">4 个任务</option></select>
+            </label>
+          </div>
+          <div class="settings-footer">
+            <button id="save-settings" class="save" type="submit">保存设置</button>
+            <span id="settings-notice" class="settings-message" role="status"></span>
+          </div>
+        </fieldset>
+      </form>
+    </section>
+  </main>
+  <template id="job-template">
+    <article class="job">
+      <div class="job-head">
+        <h2 class="job-title"></h2>
+        <span class="status"></span>
+        <span class="duration"></span>
+      </div>
+      <div class="job-actions">
+        <button class="expand" type="button" aria-expanded="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg><span>查看详情</span></button>
+        <button class="cancel" type="button" hidden>取消任务</button>
+      </div>
+      <div class="detail" hidden>
+        <nav class="detail-nav" aria-label="详情分区">
+          <button type="button" data-detail="activity" aria-pressed="true">活动</button>
+          <button type="button" data-detail="result" aria-pressed="false">结果</button>
+          <button type="button" data-detail="info" aria-pressed="false">运行信息</button>
+        </nav>
+        <div class="detail-content">
+          <section data-part="activity" aria-label="活动时间轴"></section>
+          <section data-part="result" aria-label="结果" hidden></section>
+          <section data-part="info" aria-label="运行信息" hidden></section>
+        </div>
+      </div>
+    </article>
+  </template>
   <!--bundle-->
 </body>
 </html>

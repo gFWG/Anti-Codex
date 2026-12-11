@@ -7,6 +7,11 @@ from openai_codex import ApprovalMode, AsyncCodex, Sandbox
 
 OUTPUT_LIMIT = 65536
 INTERRUPT_TIMEOUT = 3.0
+STARTED_LABELS = {
+    "commandExecution": "正在执行命令", "fileChange": "正在修改文件",
+    "mcpToolCall": "正在调用工具", "dynamicToolCall": "正在调用工具",
+    "collabAgentToolCall": "正在调用协作工具", "webSearch": "正在搜索网页",
+}
 
 
 def _value(value):
@@ -25,22 +30,15 @@ def _bounded(text):
     return text[:remaining // 2] + notice + text[-(remaining - remaining // 2):]
 
 
-def _record_item(job, item, started=False, final_seen=False):
+def _record_completed_item(job, item, final_seen):
     item = _unwrap(item)
     kind = getattr(item, "type", None)
-    if started:
-        labels = {"commandExecution": "正在执行命令", "fileChange": "正在修改文件",
-                  "mcpToolCall": "正在调用工具", "dynamicToolCall": "正在调用工具",
-                  "collabAgentToolCall": "正在调用协作工具", "webSearch": "正在搜索网页"}
-        if kind in labels:
-            job.note(labels[kind])
-        return
     if kind == "agentMessage":
         phase = _value(getattr(item, "phase", None))
         text = getattr(item, "text", "")
-        if phase == "final_answer" or phase is None:
-            if text:
-                job.output = _bounded(text)
+        if text and phase in ("final_answer", None):
+            job.output = _bounded(text)
+            return True
         elif phase == "partial_answer" and text and not final_seen:
             job.output = _bounded(text)
         # Commentary and thought text are intentionally not exposed as activity.
@@ -48,12 +46,12 @@ def _record_item(job, item, started=False, final_seen=False):
         status = _value(getattr(item, "status", None))
         if status not in (None, "completed"):
             job.note("文件修改未完成" if status != "declined" else "文件修改被拒绝")
-            return
+            return final_seen
         for change in getattr(item, "changes", []):
             change_kind = _unwrap(change.kind)
             action = getattr(change_kind, "type", "update")
-            job.changed(change.path, "delete" if getattr(change_kind, "move_path", None) else action)
             moved = getattr(change_kind, "move_path", None)
+            job.changed(change.path, "delete" if moved else action)
             if moved:
                 job.changed(moved, "add")
         job.note("文件修改完成")
@@ -68,35 +66,7 @@ def _record_item(job, item, started=False, final_seen=False):
     elif kind in ("mcpToolCall", "dynamicToolCall", "collabAgentToolCall", "webSearch"):
         status = _value(getattr(item, "status", None))
         job.note("工具调用失败" if status in ("failed", "declined") else "工具调用结束")
-
-
-@contextlib.asynccontextmanager
-async def _owned_client(config):
-    # The SDK starts its subprocess in a thread. Shield entry so cancellation
-    # cannot abandon that thread between spawning the process and initialization.
-    client = AsyncCodex(config)
-    entry = asyncio.create_task(client.__aenter__())
-    try:
-        entered = await asyncio.shield(entry)
-    except asyncio.CancelledError:
-        # start() runs in a thread. A close before it publishes the subprocess
-        # can be a no-op; a close afterwards also wakes a stuck initialize RPC.
-        while not entry.done():
-            await asyncio.wait({entry}, timeout=0.25)
-            if not entry.done():
-                await client.close()
-        try:
-            await entry
-        except Exception:
-            # SDK entry closes the client when initialization raises Exception.
-            pass
-        else:
-            await client.__aexit__(None, None, None)
-        raise
-    try:
-        yield entered
-    finally:
-        await client.__aexit__(None, None, None)
+    return final_seen
 
 
 async def run_job(job):
@@ -109,7 +79,7 @@ async def run_job(job):
     turn = None
     completed = False
     try:
-        async with _owned_client(runtime.config(job.cwd)) as codex:
+        async with runtime.owned_client(AsyncCodex(runtime.config(job.cwd))) as codex:
             try:
                 options = dict(cwd=job.cwd, sandbox=sandbox,
                                approval_mode=ApprovalMode.deny_all, model=job.model or None)
@@ -128,14 +98,11 @@ async def run_job(job):
                 async with contextlib.aclosing(turn.stream()) as stream:
                     async for event in stream:
                         if event.method == "item/started":
-                            _record_item(job, event.payload.item, started=True)
+                            kind = getattr(_unwrap(event.payload.item), "type", None)
+                            if kind in STARTED_LABELS:
+                                job.note(STARTED_LABELS[kind])
                         elif event.method == "item/completed":
-                            native_item = _unwrap(event.payload.item)
-                            _record_item(job, native_item, final_seen=final_seen)
-                            if (getattr(native_item, "type", None) == "agentMessage"
-                                    and _value(getattr(native_item, "phase", None)) in ("final_answer", None)
-                                    and getattr(native_item, "text", "")):
-                                final_seen = True
+                            final_seen = _record_completed_item(job, event.payload.item, final_seen)
                         elif event.method == "turn/completed":
                             result = event.payload.turn
                             if result.id != turn.id:

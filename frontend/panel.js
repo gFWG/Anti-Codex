@@ -1,6 +1,6 @@
 import { App, applyDocumentTheme, applyHostStyleVariables, applyHostFonts } from "@modelcontextprotocol/ext-apps";
 
-const app = new App({ name: "Codex Tasks", version: "1.0.0" }, {});
+const app = new App({ name: "Codex Worker", version: "1.0.0" }, {});
 const $ = id => document.getElementById(id);
 const cards = new Map();
 const activeStatuses = new Set(["queued", "starting", "running", "cancelling"]);
@@ -9,12 +9,18 @@ const labels = {
   completed: "已完成", succeeded: "已完成", failed: "失败", error: "失败",
   cancelled: "已取消", canceled: "已取消", timed_out: "已超时"
 };
+const clock = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
+const custom = ":custom";
+let view = "tasks";
+let ready = false;
 let timer;
 let polling = false;
 let refreshRequested = false;
-let ready = false;
 let revision = 0;
-let settingLimit = false;
+let settingsLoaded = false;
+let settingsDirty = false;
+let settingsOperation = null;
+let models = [];
 
 function applyHostContext(context) {
   if (context?.theme) applyDocumentTheme(context.theme);
@@ -36,7 +42,7 @@ function payload(value) {
   return data;
 }
 
-async function call(name, args) {
+async function call(name, args = {}) {
   return payload(await app.callServerTool({ name, arguments: args }));
 }
 
@@ -47,175 +53,219 @@ function node(tag, cls, text) {
   return element;
 }
 
-function notice(error) {
-  $("notice").textContent = error ? (error.message || String(error)) : "";
+function notice(id, text = "", error = false) {
+  const element = $(id);
+  element.textContent = text;
+  element.classList.toggle("error", error);
 }
 
-function when(value) {
-  if (value == null || value === "") return "";
+function showError(id, error) {
+  notice(id, error.message || String(error), true);
+}
+
+function dateAt(value) {
+  if (value == null || value === "") return null;
   const numeric = typeof value === "number" ? value : /^\d+(\.\d+)?$/.test(value) ? Number(value) : null;
   const date = new Date(numeric == null ? value : numeric < 1e12 ? numeric * 1000 : numeric);
-  return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString();
+  return Number.isNaN(date.getTime()) ? null : date;
 }
 
 function elapsed(value) {
-  const seconds = Number(value);
-  if (value == null || !Number.isFinite(seconds) || seconds < 0) return "";
-  const whole = Math.floor(seconds);
-  if (whole < 60) return `${whole} 秒`;
-  if (whole < 3600) return `${Math.floor(whole / 60)} 分 ${whole % 60} 秒`;
-  return `${Math.floor(whole / 3600)} 小时 ${Math.floor(whole % 3600 / 60)} 分`;
+  if (!Number.isFinite(value) || value < 0) return "";
+  const whole = Math.floor(value);
+  if (whole < 60) return whole + " 秒";
+  if (whole < 3600) return Math.floor(whole / 60) + " 分 " + whole % 60 + " 秒";
+  return Math.floor(whole / 3600) + " 小时 " + Math.floor(whole % 3600 / 60) + " 分";
 }
 
-function displayDefault(value) {
-  return !value || value === "default" ? "默认" : String(value);
-}
-
-function button(label, action) {
-  const element = node("button", "", label);
-  element.type = "button";
-  element.onclick = async () => {
-    element.disabled = true;
-    try { await action(); } catch (error) { notice(error); }
-    finally { element.disabled = false; }
-  };
-  return element;
-}
-
-async function copy(text) {
-  if (!navigator.clipboard?.writeText) throw new Error("无法访问剪贴板，请手动选择复制。");
-  await navigator.clipboard.writeText(text);
-  notice("");
+function selectPanel(buttons, selected) {
+  for (const button of buttons) {
+    const active = button === selected;
+    button.setAttribute("aria-pressed", String(active));
+    $(button.getAttribute("aria-controls")).hidden = !active;
+  }
 }
 
 function createCard(job) {
-  const article = node("article", "job");
-  const head = node("div", "job-head");
-  const top = node("div", "top");
-  const title = node("div", "title");
-  const status = node("span", "status");
-  const id = node("div", "id");
-  const event = node("div", "event");
-  const meta = node("div", "meta");
-  top.append(title, status);
-  head.append(top, id, event, meta);
-
-  const details = node("details");
-  const summary = node("summary", "", "查看详情");
-  const body = node("div", "detail");
-  const content = node("div", "detail-content", "加载中…");
-  const actions = node("div", "actions");
-  const fallback = node("div", "fallback");
-  fallback.hidden = true;
-  const fallbackText = node("code");
-  fallback.append(node("div", "", "无法打开链接时，可在终端继续此会话："), fallbackText);
-  const card = { article, title, status, id, event, meta, details, content, actions, fallback, fallbackText,
-    job, detail: null, detailPending: false, detailTerminal: false, fallbackVisible: false };
-  const cancel = button("取消任务", async () => {
-    revision++;
-    try { await call("codex_cancel", { job_id: card.job.id }); }
-    finally { revision++; requestRefresh(); }
-  });
-  const copyId = button("复制 Thread ID", () => copy(card.job.thread_id || card.detail?.thread_id));
-  const open = button("在 Codex 中打开", async () => {
-    try {
-      const result = await app.openLink({ url: "codex://threads/" + encodeURIComponent(card.job.thread_id || card.detail?.thread_id) });
-      if (result?.isError) throw new Error("宿主拒绝打开链接");
-    } catch {
-      card.fallbackVisible = true;
-      updateActions(card);
+  const article = $("job-template").content.firstElementChild.cloneNode(true);
+  const pick = selector => article.querySelector(selector);
+  const title = pick(".job-title");
+  const detail = pick(".detail");
+  const expand = pick(".expand");
+  const cancel = pick(".cancel");
+  const detailButtons = article.querySelectorAll("[data-detail]");
+  const card = {
+    article, title, detail, cancel, detailButtons, job,
+    status: pick(".status"), duration: pick(".duration"),
+    tab: "activity", data: null, error: "", pending: false, terminal: false, dirty: false, cancelling: false
+  };
+  title.id = "job-title-" + job.id;
+  article.setAttribute("aria-labelledby", title.id);
+  detail.id = "job-detail-" + job.id;
+  expand.setAttribute("aria-controls", detail.id);
+  expand.onclick = () => {
+    detail.hidden = !detail.hidden;
+    expand.setAttribute("aria-expanded", String(!detail.hidden));
+    expand.querySelector("span").textContent = detail.hidden ? "查看详情" : "收起详情";
+    if (!detail.hidden) {
+      if (!card.data && !activeStatuses.has(card.job.status)) showDetail(card, "result");
+      renderDetail(card);
+      void refreshDetail(card);
     }
-  });
-  fallback.append(button("复制命令", () => copy("codex resume " + (card.job.thread_id || card.detail?.thread_id))));
-  card.cancel = cancel;
-  card.copyId = copyId;
-  card.open = open;
-  actions.append(cancel, copyId, open);
-  body.append(content, actions, fallback);
-  details.append(summary, body);
-  article.append(head, details);
-  details.addEventListener("toggle", () => { if (details.open) void refreshDetail(card); });
+  };
+  for (const button of detailButtons) {
+    const section = pick('[data-part="' + button.dataset.detail + '"]');
+    section.id = detail.id + "-" + button.dataset.detail;
+    button.setAttribute("aria-controls", section.id);
+    button.onclick = () => {
+      showDetail(card, button.dataset.detail);
+      renderDetail(card);
+    };
+  }
+  cancel.onclick = async () => {
+    card.cancelling = true;
+    notice("action-notice");
+    updateCard(card, card.job);
+    revision++;
+    try {
+      const summary = await call("codex_cancel", { job_id: card.job.id });
+      if (summary.id === card.job.id) updateCard(card, summary);
+      if (cancel.hidden) expand.focus();
+    } catch (error) {
+      showError("action-notice", error);
+    } finally {
+      card.cancelling = false;
+      revision++;
+      updateCard(card, card.job);
+      requestRefresh();
+    }
+  };
   return card;
 }
 
-function updateActions(card) {
-  const thread = card.job.thread_id || card.detail?.thread_id;
-  card.cancel.hidden = !activeStatuses.has(card.job.status) || card.job.status === "cancelling";
-  card.copyId.hidden = !thread;
-  card.open.hidden = !thread;
-  card.fallback.hidden = !thread || !card.fallbackVisible;
-  card.fallbackText.textContent = thread ? "codex resume " + thread : "";
+function showDetail(card, tab) {
+  card.tab = tab;
+  selectPanel(card.detailButtons, Array.from(card.detailButtons).find(button => button.dataset.detail === tab));
 }
 
 function updateCard(card, job) {
   card.job = { ...card.job, ...job };
   const current = card.job;
+  const status = card.cancelling && activeStatuses.has(current.status) ? "cancelling" : current.status;
   card.title.textContent = current.title || "未命名任务";
-  card.status.textContent = labels[current.status] || current.status || "未知状态";
-  card.status.className = "status " + String(current.status || "").replace(/[^a-z_]/g, "");
-  card.id.textContent = current.id || "";
-  card.event.textContent = [current.activity || "暂无活动", when(current.last_event_at)].filter(Boolean).join(" · ");
-  card.meta.textContent = [`模型：${displayDefault(current.model)}`, `推理：${displayDefault(current.effort)}`, elapsed(current.elapsed_sec)].filter(Boolean).join(" · ");
-  updateActions(card);
+  card.status.textContent = labels[status] || status || "未知状态";
+  card.article.dataset.status = status ?? "";
+  const duration = elapsed(current.elapsed_sec);
+  card.duration.textContent = current.started_at != null && duration
+    ? (activeStatuses.has(status) ? "已运行 " : "耗时 ") + duration : "";
+  card.duration.hidden = !card.duration.textContent;
+  card.cancel.hidden = !activeStatuses.has(status);
+  card.cancel.disabled = status === "cancelling";
 }
 
-function line(parent, label, value) {
-  if (value == null || value === "") return;
-  const paragraph = node("p");
-  paragraph.append(node("strong", "", label + "："), document.createTextNode(String(value)));
-  parent.append(paragraph);
+function timeline(section, job) {
+  if (!job.events?.length) {
+    section.append(node("p", "notice", "暂无活动。"));
+    return;
+  }
+  const list = node("ol", "timeline");
+  for (const event of job.events) {
+    const item = node("li");
+    const date = dateAt(event.time);
+    const time = node("time", "", date ? clock.format(date) : "");
+    if (date) {
+      time.dateTime = date.toISOString();
+      time.title = date.toLocaleString();
+    }
+    const mark = node("span", "track");
+    mark.setAttribute("aria-hidden", "true");
+    item.append(time, mark, node("span", "event", event.text));
+    list.append(item);
+  }
+  section.append(list);
 }
 
-function section(parent, title, content) {
-  if (!content) return;
-  parent.append(node("h3", "", title), node("pre", "", content));
+function result(section, job) {
+  const output = node("div", "detail-section");
+  const placeholder = activeStatuses.has(job.status) ? "任务完成后显示输出。" : "暂无输出。";
+  output.append(node("h3", "", "输出"), job.output ? node("pre", "", job.output) : node("p", "muted", placeholder));
+  section.append(output);
+  if (job.error) {
+    const error = node("div", "detail-section");
+    error.append(node("h3", "", "错误"), node("pre", "error", job.error));
+    section.append(error);
+  }
+  if (job.files?.length) {
+    const files = node("div", "detail-section");
+    const list = node("ul", "files");
+    for (const file of job.files) {
+      const item = node("li");
+      item.append(node("code", "", file.path), node("span", "", file.kind));
+      list.append(item);
+    }
+    files.append(node("h3", "", "文件变更"), list);
+    section.append(files);
+  }
+}
+
+function runInfo(section, job) {
+  const info = node("dl", "run-info detail-section");
+  const rows = [
+    ["模型", job.model ?? "跟随 Codex 配置"], ["推理强度", job.effort ?? "自动"],
+    ["工作目录", job.cwd, true], ["沙箱", job.sandbox, true], ["Job ID", job.id, true],
+    ["Thread ID", job.thread_id, true], ["Turn ID", job.turn_id, true],
+    ["创建", dateAt(job.created_at)?.toLocaleString()], ["开始", dateAt(job.started_at)?.toLocaleString()],
+    ["结束", dateAt(job.ended_at)?.toLocaleString()]
+  ];
+  for (const [label, value, code] of rows) {
+    if (value == null || value === "") continue;
+    const desc = node("dd");
+    desc.append(code ? node("code", "", value) : document.createTextNode(value));
+    info.append(node("dt", "", label), desc);
+  }
+  section.append(info);
 }
 
 function renderDetail(card) {
+  const part = card.detail.querySelector('[data-part="' + card.tab + '"]');
   const selection = window.getSelection();
-  if (selection?.toString() && card.content.contains(selection.anchorNode)) {
-    card.detailDirty = true;
+  if (selection?.toString() && part.contains(selection.anchorNode)) {
+    card.dirty = true;
     return;
   }
-  card.detailDirty = false;
-  const job = { ...card.detail, ...card.job };
-  const content = card.content;
-  content.replaceChildren();
-  line(content, "模型", displayDefault(job.model));
-  line(content, "推理强度", displayDefault(job.effort));
-  line(content, "工作目录", job.cwd);
-  line(content, "沙箱", job.sandbox);
-  line(content, "创建", when(job.created_at));
-  line(content, "开始", when(job.started_at));
-  line(content, "结束", when(job.ended_at));
-  line(content, "Thread ID", job.thread_id);
-  line(content, "Turn ID", job.turn_id);
-  section(content, "输出", job.output);
-  section(content, "错误", job.error);
-  if (job.events?.length) section(content, "活动", job.events.map(event => [when(event.time), event.text].filter(Boolean).join(" · ")).join("\n"));
-  if (job.files?.length) section(content, "文件变更", job.files.map(file => [file.kind, file.path].filter(Boolean).join(" · ")).join("\n"));
-  updateActions(card);
+  card.dirty = false;
+  part.replaceChildren();
+  const job = { ...card.data, ...card.job };
+  if (card.tab === "info") runInfo(part, job);
+  else if (!card.data && card.error) part.append(node("p", "notice error", card.error));
+  else if (!card.data) part.append(node("p", "notice", "正在读取详情…"));
+  else if (card.tab === "activity") timeline(part, job);
+  else result(part, job);
 }
 
 async function refreshDetail(card) {
-  if (card.detailPending || card.detailTerminal || document.hidden || !card.details.open) return;
-  card.detailPending = true;
+  if (card.pending || card.terminal || document.hidden || view !== "tasks" || card.detail.hidden) return;
+  card.pending = true;
   const version = revision;
   try {
     const detail = await call("codex_result", { job_id: card.job.id, wait_sec: 0, include_events: true });
-    if (version !== revision) return;
-    card.detail = detail;
-    card.detailTerminal = !!detail.status && !activeStatuses.has(detail.status);
+    if (version !== revision || !cards.has(card.job.id)) return;
+    card.data = detail;
+    card.error = "";
+    card.terminal = !!detail.status && !activeStatuses.has(detail.status);
     renderDetail(card);
-  } catch (error) { notice(error); }
-  finally { card.detailPending = false; }
+  } catch (error) {
+    if (version === revision) {
+      card.error = error.message || String(error);
+      renderDetail(card);
+    }
+  } finally {
+    card.pending = false;
+  }
 }
 
-function render(data) {
-  if (!data || !Array.isArray(data.jobs)) throw new Error("任务列表格式无效");
-  ready = true;
-  $("limit").disabled = settingLimit;
-  if (!settingLimit && document.activeElement !== $("limit") && data.limit != null) $("limit").value = String(data.limit);
+function renderTasks(data) {
+  if (!Array.isArray(data?.jobs)) throw new Error("任务列表格式无效");
   const list = $("jobs");
   const seen = new Set();
   list.querySelector(".empty")?.remove();
@@ -229,67 +279,205 @@ function render(data) {
       list.append(card.article);
     }
     updateCard(card, job);
+    if (!card.detail.hidden) renderDetail(card);
   }
   for (const [id, card] of cards) {
-    if (!seen.has(id)) { card.article.remove(); cards.delete(id); }
+    if (!seen.has(id)) {
+      card.article.remove();
+      cards.delete(id);
+    }
   }
-  if (!cards.size) list.append(node("div", "empty", "还没有任务。通过 Agent 提交任务后，这里会显示进度。"));
-  $("sync").textContent = "已更新 · " + new Date().toLocaleTimeString();
+  if (!cards.size) list.append(node("p", "empty", "还没有任务。通过 Agent 提交任务后，这里会显示进度。"));
+  notice("task-notice");
 }
 
-function requestRefresh() {
-  if (polling) refreshRequested = true;
-  else void refresh();
-}
-
-async function refresh() {
-  if (!ready || document.hidden) return;
-  if (polling) { refreshRequested = true; return; }
+async function requestRefresh() {
+  if (!ready || document.hidden || view !== "tasks") return;
+  if (polling) {
+    refreshRequested = true;
+    return;
+  }
   polling = true;
   const version = revision;
   try {
-    const data = await call("codex_list", {});
+    const data = await call("codex_list");
     if (version === revision) {
-      render(data);
-      notice("");
-      for (const card of cards.values()) if (card.details.open) await refreshDetail(card);
+      renderTasks(data);
+      await Promise.all(Array.from(cards.values(), refreshDetail));
     }
-  } catch (error) { notice(error); }
-  finally {
+  } catch (error) {
+    showError("task-notice", error);
+  } finally {
     polling = false;
     clearTimeout(timer);
-    if (!document.hidden) {
-      if (refreshRequested) { refreshRequested = false; void refresh(); }
-      else timer = setTimeout(refresh, 5000);
+    if (!document.hidden && view === "tasks") {
+      if (refreshRequested) {
+        refreshRequested = false;
+        requestRefresh();
+      } else {
+        timer = setTimeout(requestRefresh, 5000);
+      }
     }
   }
 }
 
-app.ontoolresult = result => {
-  try { revision++; render(payload(result)); requestRefresh(); } catch (error) { notice(error); }
+function modelId() {
+  return $("model").value === custom ? $("custom-model").value.trim() : $("model").value;
+}
+
+function updateEfforts(preferred = $("effort").value) {
+  const model = models.find(item => item.model === modelId());
+  const efforts = model?.supportedReasoningEfforts.map(item => item.reasoningEffort) ?? [];
+  const automatic = model?.defaultReasoningEffort ? "自动（" + model.defaultReasoningEffort + "）" : "自动";
+  $("effort").replaceChildren(new Option(automatic, ""), ...efforts.map(value => new Option(value, value)));
+  $("effort").value = efforts.includes(preferred) ? preferred : "";
+}
+
+function showCustom() {
+  const show = $("model").value === custom;
+  $("custom-model-field").hidden = !show;
+  $("custom-model").disabled = !show;
+  $("custom-model").required = show;
+}
+
+function setModelOptions(selected, keepCustom = false) {
+  const known = models.some(item => item.model === selected);
+  const selectedCustom = keepCustom || Boolean(selected && !known);
+  $("model").replaceChildren(
+    new Option("跟随 Codex 配置", ""),
+    ...models.map(item => new Option(item.displayName || item.model, item.model)),
+    new Option("自定义模型…", custom)
+  );
+  $("model").value = selectedCustom ? custom : selected ?? "";
+  if (selectedCustom && !keepCustom) $("custom-model").value = selected;
+  showCustom();
+}
+
+function setSettingsOperation(operation) {
+  settingsOperation = operation;
+  const refreshingModels = operation === "refresh";
+  $("settings-fields").disabled = !settingsLoaded || operation === "read" || operation === "save";
+  $("model-refresh").disabled = refreshingModels;
+  $("model-refresh").setAttribute("aria-busy", String(refreshingModels));
+  $("save-settings").disabled = refreshingModels;
+}
+
+async function readSettings() {
+  if (!ready || settingsOperation || settingsDirty) return;
+  setSettingsOperation("read");
+  notice("settings-notice", "正在读取设置…");
+  try {
+    const [settings, catalog] = await Promise.allSettled([call("codex_settings"), call("codex_models", { refresh: false })]);
+    if (settings.status === "rejected") throw settings.reason;
+    if (catalog.status === "fulfilled") models = catalog.value.models;
+    $("custom-model").value = "";
+    setModelOptions(settings.value.model);
+    updateEfforts(settings.value.effort);
+    $("limit").value = String(settings.value.limit);
+    settingsLoaded = true;
+    if (catalog.status === "rejected") notice("settings-notice", "请刷新模型列表。", true);
+    else notice("settings-notice");
+  } catch (error) {
+    showError("settings-notice", error);
+  } finally {
+    setSettingsOperation(null);
+  }
+}
+
+$("model-refresh").onclick = async () => {
+  setSettingsOperation("refresh");
+  notice("settings-notice", "正在刷新…");
+  try {
+    const catalog = await call("codex_models", { refresh: true });
+    const selected = modelId();
+    const keepCustom = $("model").value === custom;
+    const effort = $("effort").value;
+    models = catalog.models;
+    setModelOptions(selected, keepCustom);
+    updateEfforts(effort);
+    if (effort !== $("effort").value) settingsDirty = true;
+    notice("settings-notice", models.length ? "模型列表已更新" : "未返回可选模型");
+  } catch (error) {
+    showError("settings-notice", error);
+  } finally {
+    setSettingsOperation(null);
+  }
+};
+
+$("model").onchange = () => {
+  showCustom();
+  updateEfforts();
+  if (!$("custom-model").disabled) $("custom-model").focus();
+};
+$("custom-model").oninput = () => {
+  $("custom-model").setCustomValidity("");
+  updateEfforts();
+};
+$("settings-form").oninput = () => {
+  settingsDirty = true;
+  if (settingsOperation !== "refresh") notice("settings-notice");
+};
+$("settings-form").onsubmit = async event => {
+  event.preventDefault();
+  if (!settingsLoaded || settingsOperation) return;
+  const model = modelId();
+  if ($("model").value === custom && !model) {
+    $("custom-model").setCustomValidity("请输入模型 ID。");
+    $("custom-model").reportValidity();
+    return;
+  }
+  setSettingsOperation("save");
+  try {
+    await call("codex_settings", { settings: { model: model || null, effort: $("effort").value || null, concurrency: Number($("limit").value) } });
+    if ($("model").value === custom) $("custom-model").value = model;
+    settingsDirty = false;
+    notice("settings-notice", "已保存");
+  } catch (error) {
+    showError("settings-notice", error);
+  } finally {
+    setSettingsOperation(null);
+  }
+};
+
+const viewButtons = document.querySelectorAll("#view-nav button");
+for (const button of viewButtons) {
+  button.onclick = () => {
+    if (view === button.dataset.view) return;
+    view = button.dataset.view;
+    selectPanel(viewButtons, button);
+    if (view === "settings") {
+      clearTimeout(timer);
+      void readSettings();
+    } else {
+      requestRefresh();
+    }
+  };
+}
+
+app.ontoolresult = response => {
+  try {
+    const data = payload(response);
+    if (!Array.isArray(data?.jobs)) return;
+    revision++;
+    renderTasks(data);
+    requestRefresh();
+  } catch (error) {
+    showError("task-notice", error);
+  }
 };
 app.onhostcontextchanged = applyHostContext;
-$("limit").onchange = async () => {
-  const limit = Number($("limit").value);
-  settingLimit = true;
-  $("limit").disabled = true;
-  revision++;
-  try {
-    const data = await call("codex_list", { concurrency: limit });
-    revision++;
-    settingLimit = false;
-    render(data);
-    notice("");
-  } catch (error) { notice(error); settingLimit = false; }
-  finally { $("limit").disabled = false; revision++; requestRefresh(); }
-};
 document.addEventListener("selectionchange", () => {
   for (const card of cards.values()) {
-    if (card.detailDirty && !window.getSelection()?.toString()) renderDetail(card);
+    if (card.dirty && !window.getSelection()?.toString()) renderDetail(card);
   }
 });
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) clearTimeout(timer);
   else requestRefresh();
 });
-app.connect().then(() => applyHostContext(app.getHostContext())).catch(notice);
+app.connect().then(() => {
+  applyHostContext(app.getHostContext());
+  ready = true;
+  if (view === "settings") void readSettings();
+  else requestRefresh();
+}).catch(error => showError("task-notice", error));

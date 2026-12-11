@@ -1,4 +1,5 @@
 """Antigravity's stdio MCP tools and conversation-scoped monitor resource."""
+import asyncio
 from contextlib import asynccontextmanager
 from importlib.resources import files
 from typing import Annotated, Literal
@@ -8,13 +9,23 @@ from mcp.server import MCPServer
 from mcp.server.apps import Apps
 from mcp.server.mcpserver.context import Context
 from openai_codex.generated.v2_all import ReasoningEffort
-from pydantic import Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from .backend import run_job
+from .catalog import ModelCatalog
 from .jobs import Manager
 
 
 manager = Manager(run_job)
+catalog = ModelCatalog()
+
+
+class SettingsInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    model: Annotated[str, Field(min_length=1, max_length=200)] | None
+    effort: ReasoningEffort | None
+    concurrency: Annotated[int, Field(ge=1, le=4, strict=True)]
 
 
 def chat_id(ctx: Context) -> str:
@@ -33,7 +44,7 @@ async def lifespan(_server):
         yield {}
     finally:
         with anyio.CancelScope(shield=True):
-            await manager.shutdown()
+            await asyncio.gather(catalog.shutdown(), manager.shutdown())
 
 
 apps = Apps()
@@ -68,7 +79,8 @@ async def codex_run(
     thread_id: str | None = None,
 ) -> dict:
     """Queue a Codex task and return its Job ID immediately. Opt into workspace-write for edits.
-    Pass a native thread_id to continue a previous session. Timeout starts at dispatch.
+    New tasks use this chat's model and effort defaults when applicable. Pass a native
+    thread_id to continue a previous session. Timeout starts at dispatch.
     """
     return manager.submit(
         chat_id(ctx), prompt=prompt, cwd=cwd, title=title, model=model,
@@ -81,6 +93,23 @@ async def codex_run(
 async def codex_list(ctx: Context, concurrency: Annotated[int, Field(ge=1, le=4)] | None = None) -> dict:
     """List compact job summaries. Optionally set this chat's concurrency (default 2)."""
     return manager.list(chat_id(ctx), limit=concurrency)
+
+
+@mcp.tool()
+async def codex_settings(ctx: Context, settings: SettingsInput | None = None) -> dict:
+    """Read or replace this chat's defaults. Null model and effort delegate to Codex."""
+    chat = chat_id(ctx)
+    if settings is None:
+        return manager.settings(chat)
+    return manager.configure(chat, model=settings.model, effort=settings.effort.value if settings.effort else None,
+                             limit=settings.concurrency)
+
+
+@mcp.tool()
+async def codex_models(ctx: Context, refresh: bool = True) -> dict:
+    """Fetch the visible Codex model catalog, or read the cached catalog with refresh=false."""
+    chat_id(ctx)
+    return await catalog.get(refresh=refresh)
 
 
 @mcp.tool()

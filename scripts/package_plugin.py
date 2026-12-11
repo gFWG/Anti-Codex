@@ -1,6 +1,7 @@
 """Build an installable Antigravity plugin zip from the checked-in runtime files."""
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile
 
 
@@ -16,11 +17,12 @@ def build():
              "skills/codex-delegate/SKILL.md"]
     for package in ("launcher/src/codex_worker_launcher", "worker/codex_worker"):
         paths.extend(path.relative_to(root).as_posix() for path in (root / package).glob("*.py"))
-    staged = target.with_suffix(".tmp")
-    with ZipFile(staged, "w", compression=ZIP_DEFLATED) as archive:
-        for rel in sorted(paths):
-            archive.write(root / rel, arcname=f"{name}/{rel}")
-    staged.replace(target)
+    with TemporaryDirectory(dir=target.parent) as tmp:
+        staged = Path(tmp) / target.name
+        with ZipFile(staged, "w", compression=ZIP_DEFLATED) as archive:
+            for rel in sorted(paths):
+                archive.write(root / rel, arcname=f"{name}/{rel}")
+        staged.replace(target)
     return target
 
 

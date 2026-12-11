@@ -18,9 +18,14 @@ async def smoke(root, data, work):
     async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as session:
         await session.initialize()
         names = {tool.name for tool in (await session.list_tools()).tools}
-        assert names == {"codex_monitor", "codex_run", "codex_result", "codex_cancel", "codex_steer", "codex_list"}, names
+        assert names == {
+            "codex_monitor", "codex_run", "codex_result", "codex_cancel",
+            "codex_steer", "codex_list", "codex_settings", "codex_models",
+        }, names
         html = await session.read_resource("ui://codex-worker/monitor.html")
-        assert "codex_result" in html.contents[0].text and "<!--bundle-->" not in html.contents[0].text
+        ui = html.contents[0].text
+        assert all(tool in ui for tool in ("codex_result", "codex_settings", "codex_models"))
+        assert "<!--bundle-->" not in ui and "codex://threads/" not in ui
 
         async def call(name, args=None, chat="A"):
             meta = {"antigravity.google/conversation_id": chat}
@@ -37,40 +42,61 @@ async def smoke(root, data, work):
                     return detail
             raise AssertionError("Live job did not complete")
 
+        async def wait_for_command(job):
+            for _ in range(100):
+                detail = await call("codex_result", {"job_id": job["id"], "include_events": True})
+                if detail["status"] == "running" and any(e["text"] == "正在执行命令" for e in detail["events"]):
+                    return
+                await asyncio.sleep(0.3)
+            raise AssertionError(f"No running command observed for {job['id']}")
+
         assert (await call("codex_monitor"))["limit"] == 2
-        await call("codex_list", {"concurrency": 1})
+        initial = {"model": None, "effort": None, "limit": 2}
+        assert await call("codex_settings") == initial
+        assert (await call("codex_models", {"refresh": False})) == {"models": []}
+        catalog = (await call("codex_models"))["models"]
+        assert catalog
+        assert (await call("codex_models", {"refresh": False}))["models"] == catalog
+        chosen = next((model for model in catalog if model["isDefault"]), catalog[0])
+        model = chosen["model"]
+        supported = {item["reasoningEffort"] for item in chosen["supportedReasoningEfforts"]}
+        effort = chosen["defaultReasoningEffort"]
+        assert chosen["displayName"] and (not supported or effort in supported), chosen
+        defaults = {"model": model, "effort": effort if supported else None, "concurrency": 1}
+        assert await call("codex_settings", {"settings": defaults}) == {
+            "model": model, "effort": defaults["effort"], "limit": 1,
+        }
+        assert await call("codex_settings", chat="B") == initial
+        assert (await call("codex_list"))["limit"] == 1
         assert (await call("codex_list", chat="B")) == {"limit": 2, "jobs": []}
+        print(f"PASS native catalog ({len(catalog)} models) / settings isolation", flush=True)
         nonce = "worker-" + uuid4().hex[:10]
         write = await call("codex_run", {"title": "Test file edit", "cwd": str(work), "sandbox": "workspace-write",
             "prompt": f"Use apply_patch to add exactly one file marker.txt containing {nonce} and a newline. "
                       "Use the patch tool so the edit is reported by Codex. Reply DONE after writing it."})
+        assert (write["model"], write["effort"]) == (model, defaults["effort"])
         edited = await finish(write)
         assert (work / "marker.txt").read_text(encoding="utf-8").strip() == nonce, edited["output"]
         assert any(Path(f["path"]).name == "marker.txt" for f in edited["files"]), edited["files"]
-        print("PASS write / native file-change event", flush=True)
+        print("PASS default model and effort / write / native file-change event", flush=True)
         resumed = await call("codex_run", {"cwd": str(work), "thread_id": edited["thread_id"],
             "prompt": "Without using tools, reply with just the worker- verification string from my previous instruction."})
         reply = await finish(resumed)
         assert reply["thread_id"] == edited["thread_id"] and reply["output"].strip() == nonce, reply["output"]
         print("PASS read-only resume / previous context", flush=True)
 
+        await call("codex_settings", {"settings": {"model": None, "effort": None, "concurrency": 2}})
+        assert await call("codex_settings") == initial
+
         command = "Start-Sleep -Seconds 12" if os.name == "nt" else "sleep 12"
         running = await call("codex_run", {"cwd": str(work),
             "prompt": f"Use the shell tool to run {command} now. Wait for it to exit, then reply FIRST, unless I update the instruction."})
-        for _ in range(100):
-            detail = await call("codex_result", {"job_id": running["id"], "include_events": True})
-            if detail["status"] == "running" and any("命令" in e["text"] for e in detail["events"]):
-                break
-            await asyncio.sleep(0.3)
+        await wait_for_command(running)
         await call("codex_steer", {"job_id": running["id"], "instruction": "After the wait, reply with exactly STEER-OK instead."})
         assert "STEER-OK" in (await finish(running))["output"]
         print("PASS native turn steering", flush=True)
         waiting = await call("codex_run", {"cwd": str(work), "prompt": f"Run {command} and wait for completion."})
-        for _ in range(100):
-            detail = await call("codex_result", {"job_id": waiting["id"], "include_events": True})
-            if detail["status"] == "running" and any("命令" in e["text"] for e in detail["events"]):
-                break
-            await asyncio.sleep(0.3)
+        await wait_for_command(waiting)
         assert (await call("codex_cancel", {"job_id": waiting["id"]}))["status"] == "cancelled"
         assert (await call("codex_list", chat="B"))["jobs"] == []
         print("PASS running cancellation / isolated queues / embedded panel", flush=True)

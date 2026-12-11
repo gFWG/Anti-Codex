@@ -1,5 +1,6 @@
 """Select the SDK runtime without installing its platform wheel at MCP startup."""
 import asyncio
+from contextlib import asynccontextmanager
 from importlib.metadata import version
 import os
 from pathlib import Path
@@ -18,6 +19,32 @@ def config(cwd):
 
 
 _install_lock = asyncio.Lock()
+
+
+@asynccontextmanager
+async def owned_client(client):
+    # SDK entry spawns the subprocess in a thread. Wait for ownership before
+    # propagating cancellation, closing the transport to wake a stuck handshake.
+    entry = asyncio.create_task(client.__aenter__())
+    try:
+        entered = await asyncio.shield(entry)
+    except asyncio.CancelledError:
+        while not entry.done():
+            await asyncio.wait({entry}, timeout=0.25)
+            if not entry.done():
+                await client.close()
+        try:
+            await entry
+        except Exception:
+            # The SDK closes the client itself on initialization errors.
+            pass
+        else:
+            await client.__aexit__(None, None, None)
+        raise
+    try:
+        yield entered
+    finally:
+        await client.__aexit__(None, None, None)
 
 
 async def prepare_runtime():

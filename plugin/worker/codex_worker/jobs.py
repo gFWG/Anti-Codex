@@ -5,10 +5,11 @@ import asyncio
 import os
 import time
 import uuid
-from dataclasses import dataclass, field
+from collections import Counter
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
-TERMINAL = {"completed", "failed", "cancelled", "timed_out"}
+TERMINAL_MESSAGES = {"completed": "已完成", "failed": "运行失败", "cancelled": "已取消", "timed_out": "运行超时"}
 MAX_JOBS = 128
 MAX_CHAT_JOBS = 32
 MAX_CHATS = 128
@@ -100,6 +101,18 @@ class Job:
             return
         self.files.append(item)
 
+    def conflicts_with(self, other):
+        if self.thread_id and other.thread_id and self.thread_id == _thread_id(other.thread_id):
+            return True
+        return self.sandbox == other.sandbox == "workspace-write" and _overlap(self.path_key, other.path_key)
+
+    def finish(self):
+        self.note(TERMINAL_MESSAGES.get(self.status, self.status))
+        self.prompt = ""
+        self.turn = None
+        self.ended_at = time.time()
+        self.done.set()
+
     def summary(self) -> dict:
         end = self.ended_at or time.time()
         fields = (
@@ -122,11 +135,21 @@ class Job:
         }
 
 
+@dataclass(frozen=True)
+class ChatSettings:
+    model: str | None = None
+    effort: str | None = None
+    limit: int = 2
+
+
+DEFAULT_SETTINGS = ChatSettings()
+
+
 class Manager:
     def __init__(self, runner):
         self.runner = runner
         self.queues = {}
-        self.limits = {}
+        self.preferences: dict[str, ChatSettings] = {}
         self.active = []
         self.closed = False
 
@@ -149,7 +172,7 @@ class Manager:
                 raise ValueError("too many chats")
             old_chat, _ = min(reclaimable, key=lambda entry: max((j.ended_at for j in entry[1]), default=0))
             del self.queues[old_chat]
-            self.limits.pop(old_chat, None)
+            self.preferences.pop(old_chat, None)
         self.queues[chat] = []
 
     def _evict(self, jobs):
@@ -174,6 +197,11 @@ class Manager:
         model = _text(model, "model", 200)
         effort = _text(effort, "effort", 100)
         thread_id = _thread_id(thread_id)
+        if thread_id is None:
+            defaults = self.preferences.get(chat, DEFAULT_SETTINGS)
+            model = model if model is not None else defaults.model
+            if effort is None and model == defaults.model:
+                effort = defaults.effort
         if sandbox not in ("read-only", "workspace-write"):
             raise ValueError("invalid sandbox")
         if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)) or not 1 <= timeout_sec <= 86400:
@@ -193,44 +221,48 @@ class Manager:
         self._schedule()
         return job.summary()
 
+    def _save_settings(self, chat, settings):
+        limit = settings.limit
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 4:
+            raise ValueError("limit must be an integer from 1 to 4")
+        self._reserve_chat(chat)
+        self.preferences[chat] = settings
+        self._schedule()
+
+    def settings(self, chat):
+        chat = self._chat(chat)
+        return asdict(self.preferences.get(chat, DEFAULT_SETTINGS))
+
+    def configure(self, chat, *, model, effort, limit):
+        chat = self._chat(chat)
+        settings = ChatSettings(model=_text(model, "model", 200), effort=_text(effort, "effort", 100), limit=limit)
+        self._save_settings(chat, settings)
+        return asdict(settings)
+
     def list(self, chat, limit=None):
         chat = self._chat(chat)
+        settings = self.preferences.get(chat, DEFAULT_SETTINGS)
         if limit is not None:
-            if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 4:
-                raise ValueError("limit must be an integer from 1 to 4")
-            self._reserve_chat(chat)
-            self.limits[chat] = limit
-            self._schedule()
-        return {"limit": self.limits.get(chat, 2), "jobs": [j.summary() for j in self.queues.get(chat, [])]}
-
-    def _eligible(self, job):
-        for active in self.active:
-            if job.thread_id and active.thread_id and _thread_id(active.thread_id) == job.thread_id:
-                return False
-            if job.sandbox == active.sandbox == "workspace-write" and _overlap(job.path_key, active.path_key):
-                return False
-        return True
+            settings = replace(settings, limit=limit)
+            self._save_settings(chat, settings)
+        return {"limit": settings.limit, "jobs": [j.summary() for j in self.queues.get(chat, [])]}
 
     def _schedule(self):
         if self.closed:
             return
-        counts = {chat: sum(j.chat == chat for j in self.active) for chat in self.queues}
+        counts = Counter(job.chat for job in self.active)
         queued = sorted(
             (j for jobs in self.queues.values() for j in jobs if j.status == "queued"),
             key=lambda j: j.created_at,
         )
-        blocked = []
+        blockers = self.active.copy()
         for job in queued:
-            if counts[job.chat] >= self.limits.get(job.chat, 2):
+            if counts[job.chat] >= self.preferences.get(job.chat, DEFAULT_SETTINGS).limit:
                 continue
             # Older blocked writers go first across chats; readers may pass them.
-            conflicts = any(
-                (job.thread_id and prior.thread_id == job.thread_id) or
-                (job.sandbox == prior.sandbox == "workspace-write" and _overlap(job.path_key, prior.path_key))
-                for prior in blocked
-            )
-            if conflicts or not self._eligible(job):
-                blocked.append(job)
+            blocked = any(job.conflicts_with(other) for other in blockers)
+            blockers.append(job)
+            if blocked:
                 continue
             self.active.append(job)
             job.status = "starting"
@@ -243,10 +275,7 @@ class Manager:
         job.cancel_reason = reason
         if job.status == "queued":
             job.status = "cancelled"
-            job.note("已取消")
-            job.prompt = ""
-            job.ended_at = time.time()
-            job.done.set()
+            job.finish()
             self._schedule()
         elif job.entered and job.task and not job.task.done():
             job.task.cancel()
@@ -263,7 +292,7 @@ class Manager:
             await self.runner(job)
             if job.cancel_reason:
                 job.status = job.cancel_reason
-            elif job.status not in TERMINAL:
+            elif job.status not in TERMINAL_MESSAGES:
                 job.status = "completed"
         except asyncio.CancelledError:
             job.status = job.cancel_reason or "cancelled"
@@ -275,13 +304,8 @@ class Manager:
                 timer.cancel()
             if job.status == "timed_out":
                 job.error = "Job timed out"
-            messages = {"completed": "已完成", "failed": "运行失败", "cancelled": "已取消", "timed_out": "运行超时"}
-            job.note(messages.get(job.status, job.status))
-            job.prompt = ""
-            job.ended_at = time.time()
-            job.turn = None
             self.active.remove(job)
-            job.done.set()
+            job.finish()
             self._schedule()
 
     async def result(self, chat, job_id, wait_sec=0):

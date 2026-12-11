@@ -7,8 +7,9 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugin" / "worker"))
 from codex_worker.jobs import Manager
 
+pytestmark = pytest.mark.asyncio
 
-@pytest.mark.asyncio
+
 async def test_slots_fifo_and_independent_chats(tmp_path):
     gates = {}
     async def runner(job):
@@ -31,10 +32,12 @@ async def test_slots_fifo_and_independent_chats(tmp_path):
     await m.shutdown()
 
 
-@pytest.mark.asyncio
 async def test_write_overlap_thread_lock_and_cleanup(tmp_path):
-    child = tmp_path / "child"
-    child.mkdir()
+    left, right = tmp_path / "left", tmp_path / "right"
+    for worktree in (left, right):
+        worktree.mkdir()
+        (worktree / ".git").touch()
+    (tmp_path / ".git").touch()
     gate = asyncio.Event()
     cleanup = asyncio.Event()
     async def runner(job):
@@ -44,14 +47,17 @@ async def test_write_overlap_thread_lock_and_cleanup(tmp_path):
         finally:
             await cleanup.wait()
     m = Manager(runner)
-    a = m.submit("a", prompt="a", cwd=str(tmp_path), sandbox="workspace-write", thread_id="12345678-1234-1234-1234-123456789abc")
-    b = m.submit("b", prompt="b", cwd=str(child), sandbox="workspace-write")
-    c = m.submit("c", prompt="c", cwd=str(child))
+    a = m.submit("a", prompt="a", cwd=str(left), sandbox="workspace-write", thread_id="12345678-1234-1234-1234-123456789abc")
+    b = m.submit("b", prompt="b", cwd=str(tmp_path), sandbox="workspace-write")
+    younger = m.submit("d", prompt="d", cwd=str(right), sandbox="workspace-write")
+    c = m.submit("c", prompt="c", cwd=str(right))
     await asyncio.sleep(0)
     assert (await m.result("b", b["id"]))["status"] == "queued"
+    # The younger writer only overlaps the queued writer.
+    assert (await m.result("d", younger["id"]))["status"] == "queued"
     assert (await m.result("c", c["id"]))["status"] == "running"
     with pytest.raises(ValueError):
-        m.submit("b", prompt="foreign", cwd=str(child), thread_id="12345678-1234-1234-1234-123456789abc")
+        m.submit("b", prompt="foreign", cwd=str(right), thread_id="12345678-1234-1234-1234-123456789abc")
     cancellation = asyncio.create_task(m.cancel("a", a["id"]))
     await asyncio.sleep(0)
     await asyncio.sleep(0)
@@ -60,11 +66,11 @@ async def test_write_overlap_thread_lock_and_cleanup(tmp_path):
     await cancellation
     await asyncio.sleep(0)
     assert (await m.result("b", b["id"]))["status"] == "running"
+    assert (await m.result("d", younger["id"]))["status"] == "queued"
     gate.set()
     await m.shutdown()
 
 
-@pytest.mark.asyncio
 async def test_cancel_startup_exception_and_validation(tmp_path):
     async def runner(job):
         raise RuntimeError("failure")
@@ -83,7 +89,6 @@ async def test_cancel_startup_exception_and_validation(tmp_path):
     await m.shutdown()
 
 
-@pytest.mark.asyncio
 async def test_steer_and_bounded_output(tmp_path):
     gate = asyncio.Event()
     received = []
@@ -111,7 +116,6 @@ async def test_steer_and_bounded_output(tmp_path):
     await m.shutdown()
 
 
-@pytest.mark.asyncio
 async def test_early_and_repeated_cancellation_preserves_cleanup(tmp_path):
     cleanup_started = asyncio.Event()
     release = asyncio.Event()
@@ -138,11 +142,12 @@ async def test_early_and_repeated_cancellation_preserves_cleanup(tmp_path):
     assert (await m.result("a", active["id"]))["status"] == "cancelled"
 
 
-@pytest.mark.asyncio
 async def test_retained_thread_ownership_uuid_alias_and_reader_bypass(tmp_path):
     gate = asyncio.Event()
     async def runner(job):
         job.status = "running"
+        if job.thread_id:
+            job.thread_id = job.thread_id.upper().replace("-", "")
         await gate.wait()
     m = Manager(runner)
     thread = "12345678-1234-1234-1234-123456789abc"
@@ -150,6 +155,8 @@ async def test_retained_thread_ownership_uuid_alias_and_reader_bypass(tmp_path):
     writer = m.submit("other", prompt="writer", cwd=str(tmp_path), sandbox="workspace-write")
     reader = m.submit("other", prompt="reader", cwd=str(tmp_path))
     await asyncio.sleep(0)
+    continuation = m.submit("owner", prompt="resume", cwd=str(tmp_path), thread_id=thread)
+    assert (await m.result("owner", continuation["id"]))["status"] == "queued"
     assert (await m.result("other", writer["id"]))["status"] == "queued"
     assert (await m.result("other", reader["id"]))["status"] == "running"
     await m.cancel("owner", owner["id"])
@@ -161,7 +168,6 @@ async def test_retained_thread_ownership_uuid_alias_and_reader_bypass(tmp_path):
     await m.shutdown()
 
 
-@pytest.mark.asyncio
 async def test_caps_eviction_and_file_deduplication(tmp_path):
     from codex_worker.jobs import MAX_CHAT_JOBS, MAX_CHATS
     async def runner(job):
@@ -178,10 +184,9 @@ async def test_caps_eviction_and_file_deduplication(tmp_path):
         await m.result("a", first["id"])
     for index in range(MAX_CHATS + 10):
         m.list(f"chat-{index}", 2)
-    assert len(m.queues) <= MAX_CHATS and len(m.limits) <= MAX_CHATS
+    assert len(m.queues) <= MAX_CHATS and len(m.preferences) <= MAX_CHATS
     await m.shutdown()
 
-@pytest.mark.asyncio
 async def test_timeout_and_caller_cancellation_do_not_interrupt_cleanup(tmp_path):
     cleanup = asyncio.Event()
     release = asyncio.Event()
@@ -207,7 +212,6 @@ async def test_timeout_and_caller_cancellation_do_not_interrupt_cleanup(tmp_path
     assert detail["error"] == "Job timed out"
     await m.shutdown()
 
-@pytest.mark.asyncio
 async def test_git_sibling_workspaces_and_prompt_preserved(tmp_path):
     repo = tmp_path / "repo"
     left, right = repo / "left", repo / "right"
@@ -234,7 +238,6 @@ async def test_git_sibling_workspaces_and_prompt_preserved(tmp_path):
     await m.shutdown()
 
 
-@pytest.mark.asyncio
 async def test_symlink_cwd_resolved_before_runner(tmp_path):
     target = tmp_path / "target"
     target.mkdir()

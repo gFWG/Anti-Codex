@@ -1,6 +1,6 @@
 {
   "name": "codex-worker",
   "displayName": "Codex Worker",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Delegate local coding tasks to Codex and follow each conversation’s queue in the side panel."
 }

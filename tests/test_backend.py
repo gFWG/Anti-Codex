@@ -71,11 +71,14 @@ class Client:
 
 
 class BackendTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch.object(backend.runtime, "prepare_runtime"))
+        self.client_type = self.enterContext(patch.object(backend, "AsyncCodex"))
+
     async def run_with(self, job, handle):
         client = Client(handle)
-        async def prepare(): pass
-        with patch.object(backend.runtime, "prepare_runtime", prepare), patch.object(backend.runtime, "config", lambda cwd: cwd), patch.object(backend, "AsyncCodex", lambda config: client):
-            await backend.run_job(job)
+        self.client_type.return_value = client
+        await backend.run_job(job)
         return client
 
     async def test_mapping_and_resume(self):
@@ -104,12 +107,11 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancel_interrupts_before_close(self):
         job = Job(); handle = Handle(["wait"]); client = Client(handle)
-        async def prepare(): pass
-        with patch.object(backend.runtime, "prepare_runtime", prepare), patch.object(backend.runtime, "config", lambda cwd: cwd), patch.object(backend, "AsyncCodex", lambda config: client):
-            task = asyncio.create_task(backend.run_job(job))
-            while job.turn is None: await asyncio.sleep(0)
-            task.cancel()
-            with self.assertRaises(asyncio.CancelledError): await task
+        self.client_type.return_value = client
+        task = asyncio.create_task(backend.run_job(job))
+        while job.turn is None: await asyncio.sleep(0)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError): await task
         self.assertTrue(handle.interrupted)
         self.assertTrue(client.closed)
         self.assertEqual(job.status, "cancelled")
@@ -123,10 +125,9 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
             async def fail(*args, **kwargs): raise RuntimeError("startup error")
             client.thread_resume = fail
             client.thread_start = fail
-            async def prepare(): pass
-            with patch.object(backend.runtime, "prepare_runtime", prepare), patch.object(backend.runtime, "config", lambda cwd: cwd), patch.object(backend, "AsyncCodex", lambda config: client):
-                with self.assertRaisesRegex(RuntimeError, "startup error"):
-                    await backend.run_job(job)
+            self.client_type.return_value = client
+            with self.assertRaisesRegex(RuntimeError, "startup error"):
+                await backend.run_job(job)
             self.assertTrue(client.closed)
             self.assertIsNone(job.turn)
 
@@ -144,27 +145,22 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancel_during_sdk_entry_waits_then_closes(self):
         job = Job()
-        client = Client(Handle([]))
         started = asyncio.Event()
         release = asyncio.Event()
-        async def enter():
-            started.set()
-            await release.wait()
-            return client
-        # Special methods resolve on the type, so use a small subclass.
         class SlowClient(Client):
             async def __aenter__(self):
-                return await enter()
+                started.set()
+                await release.wait()
+                return self
         client = SlowClient(Handle([]))
-        async def prepare(): pass
-        with patch.object(backend.runtime, "prepare_runtime", prepare), patch.object(backend.runtime, "config", lambda cwd: cwd), patch.object(backend, "AsyncCodex", lambda config: client):
-            task = asyncio.create_task(backend.run_job(job))
-            await started.wait()
-            task.cancel()
-            await asyncio.sleep(0)
-            self.assertFalse(task.done())
-            release.set()
-            with self.assertRaises(asyncio.CancelledError): await task
+        self.client_type.return_value = client
+        task = asyncio.create_task(backend.run_job(job))
+        await started.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        self.assertFalse(task.done())
+        release.set()
+        with self.assertRaises(asyncio.CancelledError): await task
         self.assertTrue(client.closed)
         self.assertEqual(job.status, "cancelled")
         self.assertIsNone(job.turn)
@@ -188,15 +184,14 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
                 closed.set()
 
         async def open_client():
-            async with backend._owned_client(None):
+            async with backend.runtime.owned_client(UnresponsiveHandshake()):
                 self.fail("unresponsive client entered")
 
-        with patch.object(backend, "AsyncCodex", return_value=UnresponsiveHandshake()):
-            task = asyncio.create_task(open_client())
-            await started.wait()
-            task.cancel()
-            with self.assertRaises(asyncio.CancelledError):
-                await asyncio.wait_for(task, 3)
+        task = asyncio.create_task(open_client())
+        await started.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 3)
         self.assertTrue(closed.is_set())
 
 
