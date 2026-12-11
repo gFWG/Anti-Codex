@@ -16,6 +16,8 @@ MAX_CHATS = 128
 MAX_EVENTS = 100
 MAX_FILES = 100
 MAX_OUTPUT = 100_000
+MAX_TIMEOUT_SEC = 86400
+STEER_ACK_TIMEOUT = 30
 
 
 def _text(value, name, maximum, required=False):
@@ -77,8 +79,12 @@ class Job:
     started_at: float | None = None
     ended_at: float | None = None
     last_event_at: float | None = None
+    last_native_event_at: float | None = None
+    last_probe_at: float | None = None
+    health: str = "normal"
     activity: str | None = None
     task: asyncio.Task | None = field(default=None, repr=False)
+    pending_steer: asyncio.Task | None = field(default=None, repr=False)
     done: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     entered: bool = field(default=False, repr=False)
     cancel_reason: str | None = field(default=None, repr=False)
@@ -110,6 +116,7 @@ class Job:
         self.note(TERMINAL_MESSAGES.get(self.status, self.status))
         self.prompt = ""
         self.turn = None
+        self.health = "normal"
         self.ended_at = time.time()
         self.done.set()
 
@@ -118,7 +125,7 @@ class Job:
         fields = (
             "id", "title", "status", "model", "effort", "cwd", "sandbox",
             "thread_id", "turn_id", "created_at", "started_at", "ended_at",
-            "last_event_at", "activity",
+            "last_event_at", "activity", "health", "last_native_event_at", "last_probe_at",
         )
         result = {name: getattr(self, name) for name in fields}
         result["elapsed_sec"] = max(0, end - self.started_at) if self.started_at else 0
@@ -181,7 +188,7 @@ class Manager:
             raise ValueError("job queue is full")
         self.queues[old.chat].remove(old)
 
-    def submit(self, chat, *, prompt, cwd, title=None, model=None, effort=None, sandbox="read-only", timeout_sec=600, thread_id=None):
+    def submit(self, chat, *, prompt, cwd, title=None, model=None, effort=None, sandbox="read-only", timeout_sec=MAX_TIMEOUT_SEC, thread_id=None):
         if self.closed:
             raise ValueError("manager is shut down")
         asyncio.get_running_loop()
@@ -204,8 +211,8 @@ class Manager:
                 effort = defaults.effort
         if sandbox not in ("read-only", "workspace-write"):
             raise ValueError("invalid sandbox")
-        if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)) or not 1 <= timeout_sec <= 86400:
-            raise ValueError("timeout_sec must be between 1 and 86400")
+        if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)) or not 1 <= timeout_sec <= MAX_TIMEOUT_SEC:
+            raise ValueError(f"timeout_sec must be between 1 and {MAX_TIMEOUT_SEC}")
         if thread_id and any(j.thread_id and _thread_id(j.thread_id) == thread_id and j.chat != chat for jobs in self.queues.values() for j in jobs):
             raise ValueError("thread belongs to another chat")
         self._reserve_chat(chat)
@@ -270,7 +277,7 @@ class Manager:
             counts[job.chat] += 1
 
     def _request_cancel(self, job, reason):
-        if job.done.is_set() or job.cancel_reason:
+        if job.done.is_set() or job.cancel_reason or job.status in TERMINAL_MESSAGES:
             return
         job.cancel_reason = reason
         if job.status == "queued":
@@ -297,11 +304,17 @@ class Manager:
         except asyncio.CancelledError:
             job.status = job.cancel_reason or "cancelled"
         except Exception as exc:
-            job.status = "failed"
-            job.error = str(exc)[:4000]
+            job.status = job.cancel_reason or "failed"
+            if not job.cancel_reason:
+                job.error = (str(exc) or type(exc).__name__)[:4000]
         finally:
             if timer:
                 timer.cancel()
+            pending = job.pending_steer
+            if pending is not None:
+                # The runner has closed the SDK client before releasing its slot.
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
             if job.status == "timed_out":
                 job.error = "Job timed out"
             self.active.remove(job)
@@ -328,10 +341,28 @@ class Manager:
     async def steer(self, chat, job_id, instruction):
         job = self._find(chat, job_id)
         instruction = _text(instruction, "instruction", 100_000, True)
-        if job.status != "running" or job.turn is None:
+        if job.status != "running" or job.turn is None or job.cancel_reason:
             raise ValueError("job is not running")
-        await job.turn.steer(instruction)
-        job.note("已发送调整指令")
+        if job.pending_steer is not None and not job.pending_steer.done():
+            raise ValueError("上一条调整指令尚未确认")
+
+        def acknowledged(task):
+            if job.pending_steer is task:
+                job.pending_steer = None
+            if not task.cancelled() and task.exception() is None and not job.done.is_set():
+                job.note("已发送调整指令")
+
+        # Losing the MCP caller cannot revoke a steer already sent to Codex.
+        # Keep its acknowledgement in flight until the SDK replies or closes.
+        pending = asyncio.create_task(job.turn.steer(instruction))
+        job.pending_steer = pending
+        pending.add_done_callback(acknowledged)
+        done, _ = await asyncio.wait({pending}, timeout=STEER_ACK_TIMEOUT)
+        if not done:
+            raise ValueError("调整指令已发出，尚未收到确认。请查看原任务。")
+        if pending.cancelled():
+            raise ValueError("任务已结束，调整指令的结果未确认。")
+        pending.result()
         return job.summary()
 
     async def shutdown(self):

@@ -1,4 +1,4 @@
-Codex Worker 0.3.0 · Antigravity App
+Codex Worker 0.4.0 · Antigravity App
 
 1. 在同一 Windows 用户下先登录 Codex。确保 Antigravity 可以从 PATH 启动 uv 与 uvx。
 2. 解压整个安装包到 %USERPROFILE%\.gemini\config\plugins。插件清单应位于 codex-worker\plugin.json。

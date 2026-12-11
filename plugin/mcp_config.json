@@ -2,8 +2,7 @@
   "mcpServers": {
     "worker": {
       "command": "uvx",
-      "args": ["--python", "3.12", "--from", "${PLUGIN_ROOT}/launcher", "codex-worker", "${PLUGIN_ROOT}", "${PLUGIN_DATA}"],
-      "timeoutSeconds": 180
+      "args": ["--python", "3.12", "--from", "${PLUGIN_ROOT}/launcher", "codex-worker", "${PLUGIN_ROOT}", "${PLUGIN_DATA}"]
     }
   }
 }

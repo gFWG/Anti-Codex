@@ -1,0 +1,130 @@
+// One iframe bridge. Reuse its App so JSON-RPC request IDs keep advancing after reconnect.
+const retryDelays = [1000, 2000, 4000];
+
+export class PanelConnection {
+  constructor(app, { readQueue, onState, onSync, visible, wantsPoll }) {
+    Object.assign(this, { app, readQueue, onState, onSync, visible, wantsPoll });
+    this.epoch = 0;
+    this.online = false;
+    this.linked = false;
+    this.failures = 0;
+    this.inflight = new Set();
+    this.disposed = false;
+    app.onclose = () => {
+      // connect() closes its own transport when the handshake fails.
+      if (!this.linked || this.disposed) return;
+      this.linked = false;
+      if (this.failures && !this.busy) return;
+      this.offline(new Error("宿主连接已关闭"));
+    };
+  }
+
+  async call(name, args, options, action = false) {
+    const epoch = this.epoch;
+    // Antigravity allows four tools/call per view. Reserve the fourth for a user action.
+    while (this.inflight.size >= (action ? 4 : 3)) await Promise.race(this.inflight);
+    if (!this.linked || epoch !== this.epoch || this.disposed) throw new Error("连接已中断");
+    if (!action && !this.visible()) throw new Error("侧栏已隐藏");
+    const request = this.app.callServerTool({ name, arguments: args }, options);
+    const settled = request.then(() => {}, () => {});
+    this.inflight.add(settled);
+    try {
+      const response = await request;
+      if (epoch !== this.epoch) throw new Error("连接已更改");
+      return response;
+    } catch (error) {
+      if (epoch === this.epoch) {
+        if (error.code === "CONNECTION_CLOSED" && this.linked) {
+          this.linked = false;
+          this.offline(error);
+          this.closing = this.app.close();
+        } else if (error.code === "REQUEST_TIMEOUT" && this.online) {
+          this.offline(error);
+        }
+      }
+      throw error;
+    } finally {
+      this.inflight.delete(settled);
+    }
+  }
+
+  offline(error) {
+    this.epoch++;
+    this.online = false;
+    this.busy = false;
+    this.again = false;
+    this.failures++;
+    this.onState(error.message || String(error), this.failures > retryDelays.length);
+    this.schedule();
+  }
+
+  schedule() {
+    clearTimeout(this.timer);
+    if (this.disposed || !this.visible() || this.busy) return;
+    if (this.failures > retryDelays.length) return;
+    if (this.failures || (this.online && this.wantsPoll())) {
+      this.timer = setTimeout(() => this.sync(), this.failures ? retryDelays[this.failures - 1] : 5000);
+    }
+  }
+
+  refresh() {
+    if (!this.failures) void this.sync();
+  }
+
+  retry() {
+    if (this.busy || this.disposed || this.failures <= retryDelays.length) return;
+    this.failures = 0;
+    this.onState("正在重新连接…", false);
+    if (this.linked) {
+      this.linked = false;
+      this.closing = this.app.close();
+    }
+    void this.sync();
+  }
+
+  async sync() {
+    if (this.disposed || !this.visible()) return;
+    if (this.busy) {
+      this.again = true;
+      return;
+    }
+    clearTimeout(this.timer);
+    this.busy = true;
+    const epoch = this.epoch;
+    const recovering = !this.online;
+    try {
+      if (!this.linked) {
+        await this.closing;
+        if (epoch !== this.epoch) return;
+        await this.app.connect(undefined, { timeout: 10000 });
+        if (epoch !== this.epoch) return;
+        this.linked = true;
+      }
+      await this.readQueue();
+      if (epoch !== this.epoch) return;
+      this.online = true;
+      this.failures = 0;
+      if (recovering) this.onState("", false);
+      await this.onSync(recovering);
+    } catch (error) {
+      if (epoch === this.epoch && this.visible()) this.offline(error);
+    } finally {
+      if (epoch === this.epoch) {
+        this.busy = false;
+        if (this.again && this.visible()) {
+          this.again = false;
+          this.refresh();
+        } else {
+          this.schedule();
+        }
+      }
+    }
+  }
+
+  dispose() {
+    this.disposed = true;
+    this.epoch++;
+    clearTimeout(this.timer);
+    void this.app.close();
+  }
+}

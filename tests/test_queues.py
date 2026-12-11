@@ -212,6 +212,75 @@ async def test_timeout_and_caller_cancellation_do_not_interrupt_cleanup(tmp_path
     assert detail["error"] == "Job timed out"
     await m.shutdown()
 
+
+async def test_long_job_deadline_and_health_snapshot(tmp_path, monkeypatch):
+    loop = asyncio.get_running_loop()
+    monotonic = loop.time
+    offset = 0
+    monkeypatch.setattr(loop, "time", lambda: monotonic() + offset)
+    gate = asyncio.Event()
+    second_started = asyncio.Event()
+
+    async def runner(job):
+        job.status = "running"
+        job.last_native_event_at = 100
+        job.last_probe_at = 200
+        job.health = "quiet"
+        if job.prompt == "queued":
+            second_started.set()
+        await gate.wait()
+
+    manager = Manager(runner)
+    manager.list("chat", limit=1)
+    try:
+        first = manager.submit("chat", prompt="slow", cwd=str(tmp_path))
+        second = manager.submit("chat", prompt="queued", cwd=str(tmp_path), timeout_sec=1)
+        await asyncio.sleep(0)
+        offset = 601
+        await asyncio.sleep(0.001)
+        running, queued = manager.list("chat")["jobs"]
+        assert (running["status"], running["health"]) == ("running", "quiet")
+        assert (running["last_native_event_at"], running["last_probe_at"]) == (100, 200)
+        assert queued["status"] == "queued"
+        offset = 86401
+        await asyncio.wait_for(second_started.wait(), 1)
+        finished = await manager.result("chat", first["id"])
+        assert (finished["status"], finished["health"]) == ("timed_out", "normal")
+        assert (await manager.result("chat", second["id"]))["status"] == "running"
+        gate.set()
+        assert (await manager.result("chat", second["id"], 1))["status"] == "completed"
+    finally:
+        await manager.shutdown()
+
+
+async def test_steer_lost_ack_is_not_replayed_or_left_pending(tmp_path, monkeypatch):
+    from codex_worker import jobs
+
+    ready = asyncio.Event()
+    sent = []
+    class Turn:
+        async def steer(self, instruction):
+            sent.append(instruction)
+            await asyncio.Event().wait()
+
+    async def runner(job):
+        job.status = "running"
+        job.turn = Turn()
+        ready.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(jobs, "STEER_ACK_TIMEOUT", 0.01)
+    manager = Manager(runner)
+    job_id = manager.submit("chat", cwd=str(tmp_path), prompt="test")["id"]
+    await ready.wait()
+    with pytest.raises(ValueError, match="尚未收到确认"):
+        await manager.steer("chat", job_id, "once")
+    with pytest.raises(ValueError, match="上一条"):
+        await manager.steer("chat", job_id, "again")
+    assert sent == ["once"]
+    await manager.shutdown()
+    assert manager._find("chat", job_id).pending_steer is None
+
 async def test_git_sibling_workspaces_and_prompt_preserved(tmp_path):
     repo = tmp_path / "repo"
     left, right = repo / "left", repo / "right"

@@ -1,5 +1,6 @@
 """Antigravity's stdio MCP tools and conversation-scoped monitor resource."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from importlib.resources import files
 from typing import Annotated, Literal
@@ -13,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .backend import run_job
 from .catalog import ModelCatalog
-from .jobs import Manager
+from .jobs import MAX_JOBS, MAX_TIMEOUT_SEC, Manager
 
 
 manager = Manager(run_job)
@@ -40,6 +41,9 @@ def chat_id(ctx: Context) -> str:
 
 @asynccontextmanager
 async def lifespan(_server):
+    # Stream, probe and steer can each block an SDK executor thread per job.
+    # Threads start on demand. Keep spare capacity to interrupt and close.
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=3 * MAX_JOBS + 8))
     try:
         yield {}
     finally:
@@ -75,12 +79,12 @@ async def codex_run(
     model: str | None = None,
     effort: ReasoningEffort | None = None,
     sandbox: Literal["read-only", "workspace-write"] = "read-only",
-    timeout_sec: Annotated[int, Field(ge=1, le=86400)] = 600,
+    timeout_sec: Annotated[int, Field(ge=1, le=MAX_TIMEOUT_SEC)] = MAX_TIMEOUT_SEC,
     thread_id: str | None = None,
 ) -> dict:
     """Queue a Codex task and return its Job ID immediately. Opt into workspace-write for edits.
     New tasks use this chat's model and effort defaults when applicable. Pass a native
-    thread_id to continue a previous session. Timeout starts at dispatch.
+    thread_id to continue a previous session. Timeout is a hard limit from dispatch (default 24 hours).
     """
     return manager.submit(
         chat_id(ctx), prompt=prompt, cwd=cwd, title=title, model=model,

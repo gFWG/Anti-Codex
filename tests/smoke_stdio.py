@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import time
 from uuid import uuid4
 
 from mcp import ClientSession, StdioServerParameters
@@ -17,13 +18,17 @@ async def smoke(root, data, work):
                              "codex-worker", str(root), str(data)], env=dict(os.environ))
     async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as session:
         await session.initialize()
-        names = {tool.name for tool in (await session.list_tools()).tools}
-        assert names == {
+        tools = {tool.name: tool for tool in (await session.list_tools()).tools}
+        assert tools.keys() == {
             "codex_monitor", "codex_run", "codex_result", "codex_cancel",
             "codex_steer", "codex_list", "codex_settings", "codex_models",
-        }, names
+        }, tools.keys()
+        assert tools["codex_run"].input_schema["properties"]["timeout_sec"]["default"] == 86400
+        monitor_meta = tools["codex_monitor"].meta
+        assert monitor_meta["com.google.antigravity/ui"]["entrypoints"][0]["type"] == "aux_pane"
         html = await session.read_resource("ui://codex-worker/monitor.html")
         ui = html.contents[0].text
+        assert len(ui.encode("utf-8")) < 10 * 1024 * 1024
         assert all(tool in ui for tool in ("codex_result", "codex_settings", "codex_models"))
         assert "<!--bundle-->" not in ui and "codex://threads/" not in ui
 
@@ -76,6 +81,7 @@ async def smoke(root, data, work):
                       "Use the patch tool so the edit is reported by Codex. Reply DONE after writing it."})
         assert (write["model"], write["effort"]) == (model, defaults["effort"])
         edited = await finish(write)
+        assert edited["health"] == "normal" and edited["last_native_event_at"]
         assert (work / "marker.txt").read_text(encoding="utf-8").strip() == nonce, edited["output"]
         assert any(Path(f["path"]).name == "marker.txt" for f in edited["files"]), edited["files"]
         print("PASS default model and effort / write / native file-change event", flush=True)
@@ -95,8 +101,16 @@ async def smoke(root, data, work):
         await call("codex_steer", {"job_id": running["id"], "instruction": "After the wait, reply with exactly STEER-OK instead."})
         assert "STEER-OK" in (await finish(running))["output"]
         print("PASS native turn steering", flush=True)
-        waiting = await call("codex_run", {"cwd": str(work), "prompt": f"Run {command} and wait for completion."})
+        quiet_command = "Start-Sleep -Seconds 90" if os.name == "nt" else "sleep 90"
+        waiting = await call("codex_run", {"cwd": str(work), "prompt": f"Run {quiet_command} and wait for completion."})
         await wait_for_command(waiting)
+        # Some runtimes emit progress during a silent command. Either the
+        # native stream or a successful probe must still be live after 45 s.
+        await asyncio.sleep(46)
+        detail = await call("codex_result", {"job_id": waiting["id"]})
+        assert detail["status"] == "running", detail
+        assert time() - max(detail["last_native_event_at"] or 0, detail["last_probe_at"] or 0) < 45
+        print("PASS silent command / " + ("thread/read probe" if detail["last_probe_at"] else "native progress"), flush=True)
         assert (await call("codex_cancel", {"job_id": waiting["id"]}))["status"] == "cancelled"
         assert (await call("codex_list", chat="B"))["jobs"] == []
         print("PASS running cancellation / isolated queues / embedded panel", flush=True)

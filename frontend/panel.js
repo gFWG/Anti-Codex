@@ -1,9 +1,11 @@
 import { App, applyDocumentTheme, applyHostStyleVariables, applyHostFonts } from "@modelcontextprotocol/ext-apps";
+import { PanelConnection } from "./connection.mjs";
 
-const app = new App({ name: "Codex Worker", version: "1.0.0" }, {});
+const app = new App({ name: "Codex Worker", version: "1.0.0" }, {}, { autoResize: false });
 const $ = id => document.getElementById(id);
 const cards = new Map();
 const activeStatuses = new Set(["queued", "starting", "running", "cancelling"]);
+const healthLabels = { quiet: "长时间无新进展，Codex 仍响应", retrying: "Codex 正在重试", checking: "正在核对执行状态" };
 const labels = {
   queued: "排队中", starting: "启动中", running: "运行中", cancelling: "正在取消",
   completed: "已完成", succeeded: "已完成", failed: "失败", error: "失败",
@@ -12,10 +14,7 @@ const labels = {
 const clock = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
 const custom = ":custom";
 let view = "tasks";
-let ready = false;
-let timer;
-let polling = false;
-let refreshRequested = false;
+let hasSnapshot = false;
 let revision = 0;
 let settingsLoaded = false;
 let settingsDirty = false;
@@ -42,8 +41,9 @@ function payload(value) {
   return data;
 }
 
-async function call(name, args = {}) {
-  return payload(await app.callServerTool({ name, arguments: args }));
+async function call(name, args = {}, action = false) {
+  const options = action ? undefined : { timeout: 10000 };
+  return payload(await connection.call(name, args, options, action));
 }
 
 function node(tag, cls, text) {
@@ -123,21 +123,26 @@ function createCard(job) {
     };
   }
   cancel.onclick = async () => {
+    if (!connection.online || card.cancelling) return;
+    const epoch = connection.epoch;
     card.cancelling = true;
     notice("action-notice");
     updateCard(card, card.job);
     revision++;
     try {
-      const summary = await call("codex_cancel", { job_id: card.job.id });
+      const summary = await call("codex_cancel", { job_id: card.job.id }, true);
       if (summary.id === card.job.id) updateCard(card, summary);
       if (cancel.hidden) expand.focus();
     } catch (error) {
-      showError("action-notice", error);
+      if (epoch === connection.epoch) {
+        notice("action-notice", "取消结果未确认，请核对任务状态。" + error.message, true);
+      }
     } finally {
+      if (epoch !== connection.epoch) return;
       card.cancelling = false;
       revision++;
       updateCard(card, card.job);
-      requestRefresh();
+      connection.refresh();
     }
   };
   return card;
@@ -160,7 +165,11 @@ function updateCard(card, job) {
     ? (activeStatuses.has(status) ? "已运行 " : "耗时 ") + duration : "";
   card.duration.hidden = !card.duration.textContent;
   card.cancel.hidden = !activeStatuses.has(status);
-  card.cancel.disabled = status === "cancelling";
+  card.cancel.disabled = !connection.online || status === "cancelling";
+  const message = activeStatuses.has(status) ? healthLabels[current.health] : "";
+  const healthNote = card.article.querySelector(".health");
+  healthNote.textContent = message || "";
+  healthNote.hidden = !message;
 }
 
 function timeline(section, job) {
@@ -215,6 +224,8 @@ function runInfo(section, job) {
     ["工作目录", job.cwd, true], ["沙箱", job.sandbox, true], ["Job ID", job.id, true],
     ["Thread ID", job.thread_id, true], ["Turn ID", job.turn_id, true],
     ["创建", dateAt(job.created_at)?.toLocaleString()], ["开始", dateAt(job.started_at)?.toLocaleString()],
+    ["最近 Codex 事件", dateAt(job.last_native_event_at)?.toLocaleString()],
+    ["最近探测成功", dateAt(job.last_probe_at)?.toLocaleString()],
     ["结束", dateAt(job.ended_at)?.toLocaleString()]
   ];
   for (const [label, value, code] of rows) {
@@ -237,35 +248,38 @@ function renderDetail(card) {
   part.replaceChildren();
   const job = { ...card.data, ...card.job };
   if (card.tab === "info") runInfo(part, job);
-  else if (!card.data && card.error) part.append(node("p", "notice error", card.error));
+  else if (card.error && !card.data) part.append(node("p", "notice error", card.error));
   else if (!card.data) part.append(node("p", "notice", "正在读取详情…"));
   else if (card.tab === "activity") timeline(part, job);
   else result(part, job);
+  if (card.error && card.data) part.prepend(node("p", "notice error", "详情更新失败，显示上次结果。" + card.error));
 }
 
 async function refreshDetail(card) {
-  if (card.pending || card.terminal || document.hidden || view !== "tasks" || card.detail.hidden) return;
+  if (!connection.online || card.pending || card.terminal || document.hidden || view !== "tasks" || card.detail.hidden) return;
+  const epoch = connection.epoch;
   card.pending = true;
   const version = revision;
   try {
     const detail = await call("codex_result", { job_id: card.job.id, wait_sec: 0, include_events: true });
-    if (version !== revision || !cards.has(card.job.id)) return;
+    if (epoch !== connection.epoch || version !== revision || !cards.has(card.job.id)) return;
     card.data = detail;
     card.error = "";
     card.terminal = !!detail.status && !activeStatuses.has(detail.status);
     renderDetail(card);
   } catch (error) {
-    if (version === revision) {
+    if (!document.hidden && epoch === connection.epoch && version === revision) {
       card.error = error.message || String(error);
       renderDetail(card);
     }
   } finally {
-    card.pending = false;
+    if (epoch === connection.epoch) card.pending = false;
   }
 }
 
 function renderTasks(data) {
   if (!Array.isArray(data?.jobs)) throw new Error("任务列表格式无效");
+  hasSnapshot = true;
   const list = $("jobs");
   const seen = new Set();
   list.querySelector(".empty")?.remove();
@@ -291,35 +305,40 @@ function renderTasks(data) {
   notice("task-notice");
 }
 
-async function requestRefresh() {
-  if (!ready || document.hidden || view !== "tasks") return;
-  if (polling) {
-    refreshRequested = true;
-    return;
-  }
-  polling = true;
-  const version = revision;
-  try {
+const connection = new PanelConnection(app, {
+  visible: () => !document.hidden,
+  wantsPoll: () => view === "tasks",
+  async readQueue() {
+    const version = revision;
     const data = await call("codex_list");
-    if (version === revision) {
-      renderTasks(data);
-      await Promise.all(Array.from(cards.values(), refreshDetail));
-    }
-  } catch (error) {
-    showError("task-notice", error);
-  } finally {
-    polling = false;
-    clearTimeout(timer);
-    if (!document.hidden && view === "tasks") {
-      if (refreshRequested) {
-        refreshRequested = false;
-        requestRefresh();
-      } else {
-        timer = setTimeout(requestRefresh, 5000);
+    if (version === revision) renderTasks(data);
+  },
+  onState(error, manual) {
+    $("reconnect").hidden = !manual;
+    const state = hasSnapshot ? "连接中断，当前显示上次结果。" : "暂时无法连接。";
+    notice("connection-notice", error ? state + (manual ? "自动重试已结束。" : "正在重试。") + error : "", !!error);
+    for (const card of cards.values()) {
+      if (error) {
+        if (card.cancelling) notice("action-notice", "取消结果未确认，恢复后请核对任务状态。", true);
+        card.cancelling = false;
+        card.pending = false;
       }
+      updateCard(card, card.job);
+    }
+    if (error && settingsOperation === "save") notice("settings-notice", "保存结果未确认，当前保留填写的设置。", true);
+    setSettingsOperation(error ? null : settingsOperation);
+  },
+  async onSync(recovered) {
+    if (recovered) applyHostContext(app.getHostContext());
+    if (document.hidden) return;
+    if (view === "settings") {
+      if (recovered) await readSettings();
+    } else {
+      for (const card of cards.values()) await refreshDetail(card);
     }
   }
-}
+});
+$("reconnect").onclick = () => connection.retry();
 
 function modelId() {
   return $("model").value === custom ? $("custom-model").value.trim() : $("model").value;
@@ -357,17 +376,19 @@ function setSettingsOperation(operation) {
   settingsOperation = operation;
   const refreshingModels = operation === "refresh";
   $("settings-fields").disabled = !settingsLoaded || operation === "read" || operation === "save";
-  $("model-refresh").disabled = refreshingModels;
+  $("model-refresh").disabled = !connection.online || refreshingModels;
   $("model-refresh").setAttribute("aria-busy", String(refreshingModels));
-  $("save-settings").disabled = refreshingModels;
+  $("save-settings").disabled = !connection.online || refreshingModels;
 }
 
 async function readSettings() {
-  if (!ready || settingsOperation || settingsDirty) return;
+  if (!connection.online || settingsOperation || settingsDirty) return;
+  const epoch = connection.epoch;
   setSettingsOperation("read");
   notice("settings-notice", "正在读取设置…");
   try {
     const [settings, catalog] = await Promise.allSettled([call("codex_settings"), call("codex_models", { refresh: false })]);
+    if (epoch !== connection.epoch) return;
     if (settings.status === "rejected") throw settings.reason;
     if (catalog.status === "fulfilled") models = catalog.value.models;
     $("custom-model").value = "";
@@ -380,15 +401,17 @@ async function readSettings() {
   } catch (error) {
     showError("settings-notice", error);
   } finally {
-    setSettingsOperation(null);
+    if (epoch === connection.epoch) setSettingsOperation(null);
   }
 }
 
 $("model-refresh").onclick = async () => {
+  if (!connection.online || settingsOperation) return;
+  const epoch = connection.epoch;
   setSettingsOperation("refresh");
   notice("settings-notice", "正在刷新…");
   try {
-    const catalog = await call("codex_models", { refresh: true });
+    const catalog = await call("codex_models", { refresh: true }, true);
     const selected = modelId();
     const keepCustom = $("model").value === custom;
     const effort = $("effort").value;
@@ -398,9 +421,9 @@ $("model-refresh").onclick = async () => {
     if (effort !== $("effort").value) settingsDirty = true;
     notice("settings-notice", models.length ? "模型列表已更新" : "未返回可选模型");
   } catch (error) {
-    showError("settings-notice", error);
+    if (epoch === connection.epoch) showError("settings-notice", error);
   } finally {
-    setSettingsOperation(null);
+    if (epoch === connection.epoch) setSettingsOperation(null);
   }
 };
 
@@ -419,7 +442,8 @@ $("settings-form").oninput = () => {
 };
 $("settings-form").onsubmit = async event => {
   event.preventDefault();
-  if (!settingsLoaded || settingsOperation) return;
+  if (!connection.online || !settingsLoaded || settingsOperation) return;
+  const epoch = connection.epoch;
   const model = modelId();
   if ($("model").value === custom && !model) {
     $("custom-model").setCustomValidity("请输入模型 ID。");
@@ -428,14 +452,14 @@ $("settings-form").onsubmit = async event => {
   }
   setSettingsOperation("save");
   try {
-    await call("codex_settings", { settings: { model: model || null, effort: $("effort").value || null, concurrency: Number($("limit").value) } });
+    await call("codex_settings", { settings: { model: model || null, effort: $("effort").value || null, concurrency: Number($("limit").value) } }, true);
     if ($("model").value === custom) $("custom-model").value = model;
     settingsDirty = false;
     notice("settings-notice", "已保存");
   } catch (error) {
-    showError("settings-notice", error);
+    if (epoch === connection.epoch) notice("settings-notice", "保存结果未确认。" + error.message, true);
   } finally {
-    setSettingsOperation(null);
+    if (epoch === connection.epoch) setSettingsOperation(null);
   }
 };
 
@@ -446,21 +470,22 @@ for (const button of viewButtons) {
     view = button.dataset.view;
     selectPanel(viewButtons, button);
     if (view === "settings") {
-      clearTimeout(timer);
+      connection.schedule();
       void readSettings();
     } else {
-      requestRefresh();
+      connection.refresh();
     }
   };
 }
 
 app.ontoolresult = response => {
+  if (connection.disposed || connection.failures) return;
   try {
     const data = payload(response);
     if (!Array.isArray(data?.jobs)) return;
-    revision++;
-    renderTasks(data);
-    requestRefresh();
+    // Repeated monitor calls update the same tab. Fetch the current queue since
+    // the notification itself carries no connection generation or snapshot revision.
+    connection.refresh();
   } catch (error) {
     showError("task-notice", error);
   }
@@ -472,12 +497,10 @@ document.addEventListener("selectionchange", () => {
   }
 });
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) clearTimeout(timer);
-  else requestRefresh();
+  connection.schedule();
+  if (!document.hidden && (!connection.online || view === "tasks")) connection.refresh();
 });
-app.connect().then(() => {
-  applyHostContext(app.getHostContext());
-  ready = true;
-  if (view === "settings") void readSettings();
-  else requestRefresh();
-}).catch(error => showError("task-notice", error));
+window.addEventListener("pagehide", event => {
+  if (!event.persisted) connection.dispose();
+});
+connection.refresh();

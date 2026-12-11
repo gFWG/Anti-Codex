@@ -3,7 +3,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugin" / "worker"))
 from codex_worker import backend
@@ -131,10 +131,130 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(client.closed)
             self.assertIsNone(job.turn)
 
+    async def test_reconnect_before_submission_and_close_each_attempt(self):
+        self.enterContext(patch.object(backend, "RETRY_DELAYS", (0, 0, 0)))
+        terminal = event("turn/completed", turn=NS(id="turn", status="completed"))
+        failed = Client(Handle([]))
+        failed.thread_start = AsyncMock(side_effect=backend.TransportClosedError("disconnected"))
+        ready = Client(Handle([terminal]))
+        ready.turn = AsyncMock(wraps=ready.turn)
+        self.client_type.side_effect = [failed, ready]
+        await backend.run_job(Job())
+        self.assertTrue(failed.closed and ready.closed)
+        self.assertIsNone(failed.turn_options)
+        ready.turn.assert_awaited_once()
+
+    async def test_quiet_active_thread_keeps_running_and_accepts_native_events(self):
+        events = asyncio.Queue()
+        class LiveHandle(Handle):
+            async def stream(self):
+                while True:
+                    yield await events.get()
+        self.enterContext(patch.object(backend, "PROBE_INTERVAL", 0.01))
+        self.enterContext(patch.object(backend, "QUIET_AFTER", 0.01))
+        client = Client(LiveHandle([]))
+        client.read = AsyncMock(return_value=NS(thread=NS(id=client.id, status=NS(type="active"))))
+        self.client_type.return_value = client
+        job = Job()
+        task = asyncio.create_task(backend.run_job(job))
+        try:
+            async with asyncio.timeout(2):
+                while getattr(job, "health", None) != "quiet":
+                    await asyncio.sleep(0.005)
+                self.assertTrue(job.last_probe_at)
+                self.assertIsNone(getattr(job, "last_native_event_at", None))
+                await events.put(event("error", will_retry=True))
+                while job.health != "retrying":
+                    await asyncio.sleep(0)
+                self.assertTrue(job.last_native_event_at)
+                await events.put(event("item/reasoning/textDelta", delta="unused"))
+                while job.health != "normal":
+                    await asyncio.sleep(0)
+                await events.put(event("turn/completed", turn=NS(id="turn", status="completed")))
+                await task
+            self.assertFalse(client.handle.interrupted)
+            self.assertFalse(any("unused" in note for note in job.notes))
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def test_legacy_probe_does_not_cancel_the_turn(self):
+        self.enterContext(patch.object(backend, "PROBE_INTERVAL", 0.01))
+        finish = asyncio.Event()
+        class LiveHandle(Handle):
+            async def stream(self):
+                await finish.wait()
+                yield event("turn/completed", turn=NS(id=self.id, status="completed"))
+        client = Client(LiveHandle([]))
+        client.read = AsyncMock(side_effect=backend.MethodNotFoundError(-32601, "thread/read unavailable"))
+        self.client_type.return_value = client
+        job = Job()
+        task = asyncio.create_task(backend.run_job(job))
+        try:
+            async with asyncio.timeout(2):
+                while not any("兼容" in note for note in job.notes):
+                    await asyncio.sleep(0.005)
+                finish.set()
+                await task
+            self.assertFalse(client.handle.interrupted)
+            client.read.assert_awaited_once()
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def test_slow_probe_with_live_events_stays_single_flight(self):
+        probed = asyncio.Event()
+        finish = asyncio.Event()
+        class ActiveHandle(Handle):
+            async def stream(self):
+                # Let a probe start, then resume native activity during the query.
+                await probed.wait()
+                while not finish.is_set():
+                    yield event("item/agentMessage/delta", delta="unused")
+                    await asyncio.sleep(0.01)
+                yield event("turn/completed", turn=NS(id=self.id, status="completed"))
+        async def slow_read():
+            probed.set()
+            await asyncio.Event().wait()
+        self.enterContext(patch.object(backend, "PROBE_INTERVAL", 0.01))
+        self.enterContext(patch.object(backend, "PROBE_TIMEOUT", 0.1))
+        client = Client(ActiveHandle([]))
+        client.read = AsyncMock(side_effect=slow_read)
+        self.client_type.return_value = client
+        task = asyncio.create_task(backend.run_job(Job()))
+        try:
+            async with asyncio.timeout(3):
+                await probed.wait()
+                await asyncio.sleep(0.25)
+                finish.set()
+                await task
+            client.read.assert_awaited_once()
+            self.assertFalse(client.handle.interrupted)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def test_idle_thread_recovers_exact_turn_on_original_connection(self):
+        self.enterContext(patch.object(backend, "PROBE_INTERVAL", 0.01))
+        client = Client(Handle(["wait"]))
+        job = Job()
+        answer = NS(id="turn", status="completed", completed_at=100, items=[
+            item("agentMessage", phase="final_answer", text="recovered"),
+        ])
+        idle = NS(id=client.id, status=NS(type="idle"))
+        client.read = AsyncMock(side_effect=[NS(thread=idle), NS(thread=NS(**vars(idle), turns=[answer]))])
+        self.client_type.return_value = client
+        await asyncio.wait_for(backend.run_job(job), 2)
+        self.assertEqual(job.output, "recovered")
+        self.assertTrue(client.closed)
+        self.assertFalse(client.handle.interrupted)
+        self.assertEqual(client.read.await_args.kwargs, {"include_turns": True})
+
     async def test_safe_activity_and_final_precedence(self):
         job = Job()
         command = item("commandExecution", status="failed", exit_code=2, command="private")
         events = [event("item/started", item=command), event("item/completed", item=command),
+                  NS(method="error", payload=backend.UnknownNotification(params={"turnId": "turn"})),
                   event("item/completed", item=item("agentMessage", phase="final_answer", text="final")),
                   event("item/completed", item=item("agentMessage", phase="partial_answer", text="late")),
                   event("turn/completed", turn=NS(id="turn", status="completed", error=None))]
@@ -193,6 +313,61 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await asyncio.wait_for(task, 3)
         self.assertTrue(closed.is_set())
+
+
+class RuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_handshake_cleanup_wakes_initialize_sent_after_reader_failure(self):
+        from openai_codex import AsyncCodex, CodexConfig
+        from codex_worker import runtime
+
+        peer = "import sys; print('{bad json', flush=True); list(sys.stdin)"
+        client = AsyncCodex(CodexConfig(launch_args_override=(sys.executable, "-u", "-c", peer)))
+        low = client._client
+        raw = low._sync
+        initialize = low.initialize
+        sent_late = asyncio.Event()
+        async def late_initialize():
+            while raw._reader_thread.is_alive():
+                await asyncio.sleep(0.005)
+            sent_late.set()
+            return await initialize()
+
+        async def enter():
+            async with runtime.owned_client(client, entry_timeout=1):
+                self.fail("invalid peer initialized")
+
+        with patch.object(low, "initialize", late_initialize):
+            task = asyncio.create_task(enter())
+            try:
+                done, _ = await asyncio.wait({task}, timeout=4)
+                self.assertIn(task, done)
+                with self.assertRaises(TimeoutError):
+                    await task
+                self.assertTrue(sent_late.is_set())
+                self.assertFalse(raw._router._response_waiters)
+                self.assertIsNone(raw._proc)
+            finally:
+                # A regression must fail the test without hanging pytest's executor.
+                raw._router.fail_all(backend.TransportClosedError("test teardown"))
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def test_preparation_timeout_cleans_up_before_releasing_install_lock(self):
+        from codex_worker import runtime
+
+        closed = asyncio.Event()
+        async def install():
+            try:
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+
+        with patch.dict(runtime.os.environ, CODEX_WORKER_CLI=""), \
+             patch.object(runtime, "PREPARE_TIMEOUT", 0.02), \
+             patch.object(runtime, "_install_runtime", install):
+            with self.assertRaisesRegex(RuntimeError, "超时"):
+                await runtime.prepare_runtime()
+        self.assertTrue(closed.is_set())
+        self.assertFalse(runtime._install_lock.locked())
 
 
 if __name__ == "__main__": unittest.main()

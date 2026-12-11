@@ -42,6 +42,8 @@
     .notice { display: block; margin-bottom: 8px; }
     .notice:empty, .settings-message:empty { display: none; }
     .error { color: var(--danger); }
+    .reconnect { margin: 0 0 10px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); }
+    .health { margin: 0 12px 8px; color: var(--accent); font-size: 12px; }
     .jobs { display: grid; gap: 10px; }
     .job, .settings-form { min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }
     .empty { padding: 22px 12px; text-align: center; color: var(--muted); }
@@ -128,8 +130,10 @@
     <button type="button" data-view="settings" aria-controls="settings" aria-pressed="false">设置</button>
   </nav>
   <main>
+    <p id="connection-notice" class="notice" role="status">正在连接…</p>
+    <button id="reconnect" class="reconnect" type="button" hidden>重新连接</button>
     <section id="tasks" aria-label="任务">
-      <p id="task-notice" class="notice" role="status">正在连接…</p>
+      <p id="task-notice" class="notice" role="status"></p>
       <p id="action-notice" class="notice" role="alert"></p>
       <div id="jobs" class="jobs"></div>
     </section>
@@ -174,6 +178,7 @@
         <span class="status"></span>
         <span class="duration"></span>
       </div>
+      <p class="health" hidden></p>
       <div class="job-actions">
         <button class="expand" type="button" aria-expanded="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg><span>查看详情</span></button>
         <button class="cancel" type="button" hidden>取消任务</button>
