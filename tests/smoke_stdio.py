@@ -10,12 +10,11 @@ from uuid import uuid4
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from plugin_stdio import worker_process
 
 
-async def smoke(root, data, work):
-    params = StdioServerParameters(
-        command="uvx", args=["--python", "3.12", "--from", str(root / "launcher"),
-                             "codex-worker", str(root), str(data)], env=dict(os.environ))
+async def smoke(root, data, work, discovery_only=False):
+    params = StdioServerParameters(**worker_process(root, data))
     async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as session:
         await session.initialize()
         tools = {tool.name: tool for tool in (await session.list_tools()).tools}
@@ -62,6 +61,9 @@ async def smoke(root, data, work):
         initial = {"model": None, "effort": None, "limit": 2, "default_timeout_sec": 86400}
         assert await call("codex_settings") == initial
         assert (await call("codex_models", {"refresh": False})) == {"models": []}
+        if discovery_only:
+            print("PASS MCP handshake / nine tools / monitor resource / chat settings", flush=True)
+            return
         catalog = (await call("codex_models"))["models"]
         assert catalog
         assert (await call("codex_models", {"refresh": False}))["models"] == catalog
@@ -140,8 +142,9 @@ async def smoke(root, data, work):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plugin", type=Path, default=Path(__file__).resolve().parents[1] / "plugin")
+    parser.add_argument("--discovery-only", action="store_true", help="Verify the plugin without submitting model tasks")
     args = parser.parse_args()
     with TemporaryDirectory(prefix="codex-worker-acceptance-") as tmp:
         work = Path(tmp) / "work"
         work.mkdir()
-        asyncio.run(smoke(args.plugin.resolve(), Path(tmp) / "data", work))
+        asyncio.run(smoke(args.plugin.resolve(), Path(tmp) / "data", work, args.discovery_only))

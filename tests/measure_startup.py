@@ -1,19 +1,19 @@
-"""Time two uvx-to-MCP handshakes with a private package cache and data directory."""
+"""Time two MCP handshakes using the plugin's configured command and a private cache."""
 import asyncio
 import json
-import os
 from pathlib import Path
 import tempfile
 from time import perf_counter
+from plugin_stdio import worker_process
 
 
 async def measure(root, scratch):
-    data = scratch / "data"
-    env = dict(os.environ, UV_CACHE_DIR=str(scratch / "cache"))
+    params = worker_process(root, scratch / "data")
+    params["env"]["UV_CACHE_DIR"] = str(scratch / "cache")
     start = perf_counter()
     proc = await asyncio.create_subprocess_exec(
-        "uvx", "--python", "3.12", "--from", str(root / "launcher"), "codex-worker",
-        str(root), str(data), env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+        params["command"], *params["args"], cwd=params["cwd"], env=params["env"],
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
     try:
         request = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "protocolVersion": "2025-11-25", "capabilities": {},
@@ -28,7 +28,7 @@ async def measure(root, scratch):
                         raise RuntimeError(response)
                     elapsed = perf_counter() - start
                     return round(elapsed, 2)
-            raise RuntimeError("uvx exited before MCP initialization")
+            raise RuntimeError("Worker exited before MCP initialization")
     finally:
         proc.stdin.close()
         await proc.wait()

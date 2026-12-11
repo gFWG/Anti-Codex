@@ -87,7 +87,7 @@ async def prepare_runtime():
 
 
 async def _install_runtime():
-    data = Path(os.environ["CODEX_WORKER_DATA"])
+    data = Path(os.environ["PLUGIN_DATA"])
     sdk_version = version("openai-codex")
     target = data / f"runtime-{sdk_version}-{sys.platform}"
     if not target.is_dir():
@@ -117,7 +117,7 @@ async def _install_runtime():
 
 
 async def check_cli():
-    cwd = Path(os.environ["CODEX_WORKER_DATA"]) / "check"
+    cwd = Path(os.environ["PLUGIN_DATA"]) / "check"
     cwd.mkdir(exist_ok=True)
     async with AsyncCodex(config(cwd)) as client:
         thread = await client.thread_start(cwd=str(cwd), sandbox=Sandbox.read_only,

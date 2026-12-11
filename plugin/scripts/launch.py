@@ -41,10 +41,11 @@ def find_compatible_cli(python, env):
 
 
 def main():
-    root, data = (Path(arg).resolve() for arg in sys.argv[1:3])
+    root = Path(os.environ["PLUGIN_ROOT"]).resolve()
+    data = Path(os.environ["PLUGIN_DATA"]).resolve()
     data.mkdir(parents=True, exist_ok=True)
     project = root / "worker"
-    env = dict(os.environ, CODEX_WORKER_DATA=str(data), PYTHONUTF8="1")
+    env = dict(os.environ, PLUGIN_DATA=str(data), PYTHONUTF8="1")
     uv = shutil.which("uv")
     if not uv:
         raise RuntimeError("Install uv and expose it on the application PATH")
@@ -56,3 +57,7 @@ def main():
                    env=env, check=True, stdin=subprocess.DEVNULL, stdout=sys.stderr)
     env["CODEX_WORKER_CLI"] = find_compatible_cli(python, env) or ""
     return subprocess.call([str(python), "-I", "-m", "codex_worker.server"], env=env)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

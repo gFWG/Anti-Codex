@@ -12,16 +12,19 @@ def build():
     name = manifest["name"]
     target = repo / "dist" / f"{name}-{manifest['version']}.zip"
     target.parent.mkdir(exist_ok=True)
-    paths = ["INSTALL.txt", "plugin.json", "mcp_config.json", "launcher/pyproject.toml", "worker/pyproject.toml",
-             "worker/uv.lock", "worker/codex_worker/panel.html", "worker/codex_worker/panel.bundle.js",
-             "skills/codex-delegate/SKILL.md"]
-    for package in ("launcher/src/codex_worker_launcher", "worker/codex_worker"):
-        paths.extend(path.relative_to(root).as_posix() for path in (root / package).glob("*.py"))
+    paths = [
+        root / rel for rel in (
+            "README.md", "plugin.json", "mcp_config.json", "scripts/launch.py",
+            "worker/pyproject.toml", "worker/uv.lock", "worker/codex_worker/panel.html",
+            "worker/codex_worker/panel.bundle.js", "skills/codex-delegate/SKILL.md",
+        )
+    ]
+    paths.extend((root / "worker/codex_worker").glob("*.py"))
     with TemporaryDirectory(dir=target.parent) as tmp:
         staged = Path(tmp) / target.name
         with ZipFile(staged, "w", compression=ZIP_DEFLATED) as archive:
-            for rel in sorted(paths):
-                archive.write(root / rel, arcname=f"{name}/{rel}")
+            for path in sorted(paths):
+                archive.write(path, arcname=f"{name}/{path.relative_to(root).as_posix()}")
         staged.replace(target)
     return target
 

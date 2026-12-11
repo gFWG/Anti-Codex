@@ -1,8 +1,9 @@
 {
   "mcpServers": {
     "worker": {
-      "command": "uvx",
-      "args": ["--python", "3.12", "--from", "${PLUGIN_ROOT}/launcher", "codex-worker", "${PLUGIN_ROOT}", "${PLUGIN_DATA}"]
+      "command": "uv",
+      "args": ["run", "--no-project", "--python", "3.12", "--", "python", "-I", "${PLUGIN_ROOT}/scripts/launch.py"],
+      "cwd": "${PLUGIN_ROOT}"
     }
   }
 }

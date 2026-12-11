@@ -59,7 +59,7 @@ async def test_chat_defaults_apply_only_to_new_tasks_and_keep_explicit_overrides
 async def test_catalog_uses_visible_native_models_and_follows_cursor(monkeypatch, tmp_path):
     prepare = AsyncMock()
     monkeypatch.setattr(catalog.runtime, "prepare_runtime", prepare)
-    monkeypatch.setenv("CODEX_WORKER_DATA", str(tmp_path))
+    monkeypatch.setenv("PLUGIN_DATA", str(tmp_path))
     model = SimpleNamespace(
         model="vendor-Model",
         display_name="Vendor Model",

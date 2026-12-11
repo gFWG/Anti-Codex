@@ -11,7 +11,7 @@ from . import runtime
 
 async def list_models():
     await runtime.prepare_runtime()
-    cwd = Path(os.environ["CODEX_WORKER_DATA"])
+    cwd = Path(os.environ["PLUGIN_DATA"])
     models = []
     async with asyncio.timeout(30), runtime.owned_client(AsyncCodexClient(runtime.config(cwd))) as client:
         await client.initialize()
