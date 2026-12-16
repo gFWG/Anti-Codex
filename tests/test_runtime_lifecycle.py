@@ -14,7 +14,6 @@ from codex_worker import jobs, runtime
 from openai_codex import client as sdk_client
 
 
-@pytest.mark.asyncio
 async def test_interrupt_does_not_wait_for_blocked_writer(monkeypatch):
     from codex_worker import backend
 
@@ -61,7 +60,6 @@ async def test_interrupt_does_not_wait_for_blocked_writer(monkeypatch):
         await task
 
 
-@pytest.mark.asyncio
 async def test_blocked_close(monkeypatch, capsys):
     monkeypatch.setattr(runtime, "CLOSE_TIMEOUT", 0.04)
     release = threading.Event()
@@ -81,7 +79,6 @@ async def test_blocked_close(monkeypatch, capsys):
         release.set()
 
 
-@pytest.mark.asyncio
 async def test_late_entry(monkeypatch):
     monkeypatch.setattr(runtime, "ENTRY_CLEANUP_TIMEOUT", 0.04)
     release, closed = asyncio.Event(), asyncio.Event()
@@ -164,7 +161,6 @@ time.sleep(60)
         time.sleep(0.02)
 
 
-@pytest.mark.asyncio
 async def test_pending_keeps_writer_and_shutdown_closes_store(monkeypatch, tmp_path):
     monkeypatch.setattr(jobs, "CANCEL_WAIT_SEC", 0.03)
     monkeypatch.setattr(jobs, "SHUTDOWN_WAIT_SEC", 0.03)
@@ -200,7 +196,6 @@ async def test_pending_keeps_writer_and_shutdown_closes_store(monkeypatch, tmp_p
         await asyncio.wait_for(job.done.wait(), 2)
 
 
-@pytest.mark.asyncio
 async def test_real_blocked_stdin(monkeypatch):
     from openai_codex import CodexConfig
     from openai_codex.async_client import AsyncCodexClient
@@ -220,7 +215,6 @@ async def test_real_blocked_stdin(monkeypatch):
             await writer
 
 
-@pytest.mark.asyncio
 async def test_cleanup_deadline_resists_cancellation(monkeypatch):
     for name in ("ENTRY_CLEANUP_TIMEOUT", "CLOSE_TIMEOUT", "KILL_WAIT_SEC"):
         monkeypatch.setattr(runtime, name, 0.02)
@@ -269,7 +263,6 @@ def test_failed_tree_kill_falls_back_but_stays_unconfirmed(monkeypatch):
     assert not proc._codex_killed
 
 
-@pytest.mark.asyncio
 async def test_stuck_kill_quarantines_only_overlapping_writes(monkeypatch, tmp_path):
     monkeypatch.setattr(runtime, "CLOSE_TIMEOUT", 0.02)
     monkeypatch.setattr(runtime, "KILL_WAIT_SEC", 0.02)
@@ -298,7 +291,6 @@ async def test_stuck_kill_quarantines_only_overlapping_writes(monkeypatch, tmp_p
         await manager.shutdown()
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["probe", "steer"])
 async def test_stubborn_rpc_does_not_delay_cleanup(monkeypatch, tmp_path, kind):
     from codex_worker import backend, lifecycle
