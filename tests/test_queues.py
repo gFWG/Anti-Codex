@@ -696,3 +696,210 @@ async def test_cancel_feedback_resumable_and_rounded_timings(tmp_path):
     finally:
         gate.set()
         await m.shutdown()
+
+
+async def test_result_incremental_and_tail_events(tmp_path):
+    from codex_worker.jobs import MAX_EVENTS
+
+    gate = asyncio.Event()
+
+    async def runner(job):
+        job.status = "running"
+        job.note("e1")
+        job.note("e2")
+        await gate.wait()
+
+    m = Manager(runner)
+    try:
+        j = m.submit("a", prompt="events", cwd=str(tmp_path))
+        await asyncio.sleep(0)
+        job = m.get_job("a", j["id"])
+
+        default_res = await m.result("a", j["id"], include_events=False)
+        assert "events" not in default_res
+        assert "next_event_index" not in default_res
+        assert "events_truncated_before_cursor" not in default_res
+
+        full_res = await m.result("a", j["id"], include_events=True)
+        assert full_res["next_event_index"] == len(full_res["events"])
+        cursor = full_res["next_event_index"]
+
+        caught_up = await m.result("a", j["id"], include_events=False, since_event_index=cursor)
+        assert caught_up["events"] == []
+        assert caught_up["next_event_index"] == cursor
+        assert caught_up["events_truncated_before_cursor"] is False
+
+        job.note("e3")
+        job.note("e4")
+        delta = await m.result("a", j["id"], include_events=False, since_event_index=cursor)
+        assert [ev["text"] for ev in delta["events"]] == ["e3", "e4"]
+        assert delta["next_event_index"] == cursor + 2
+        assert delta["events_truncated_before_cursor"] is False
+
+        tail = await m.result("a", j["id"], include_events=False, tail_events=2)
+        assert [ev["text"] for ev in tail["events"]] == ["e3", "e4"]
+        assert tail["next_event_index"] == cursor + 2
+        assert "events_truncated_before_cursor" not in tail
+
+        # Exceed MAX_EVENTS to verify sliding-window cursor behavior.
+        for idx in range(MAX_EVENTS + 5):
+            job.note(f"bulk-{idx}")
+        assert job.events_omitted > 0
+
+        stale = await m.result("a", j["id"], include_events=False, since_event_index=0)
+        assert stale["events_truncated_before_cursor"] is True
+        assert len(stale["events"]) == MAX_EVENTS
+        assert stale["next_event_index"] == job.events_omitted + MAX_EVENTS
+
+        in_window = await m.result("a", j["id"], include_events=False, since_event_index=job.events_omitted + 95)
+        assert in_window["events_truncated_before_cursor"] is False
+        assert len(in_window["events"]) == 5
+
+        for kwargs in (
+            {"since_event_index": 0, "tail_events": 1},
+            {"since_event_index": -1},
+            {"since_event_index": True},
+            {"tail_events": 0},
+            {"tail_events": MAX_EVENTS + 1},
+            {"tail_events": True},
+        ):
+            with pytest.raises(ValueError):
+                await m.result("a", j["id"], **kwargs)
+
+        with pytest.raises(ValueError, match="single job_id"):
+            await m.result_many("a", [j["id"]], since_event_index=0)
+        with pytest.raises(ValueError, match="single job_id"):
+            await m.result_many("a", [j["id"]], tail_events=1)
+
+        gate.set()
+        await m.result("a", j["id"], wait_sec=1)
+    finally:
+        await m.shutdown()
+
+
+async def test_list_filtering_ordering_and_pagination(tmp_path):
+    gate = asyncio.Event()
+
+    async def runner(job):
+        job.status = "running"
+        if job.prompt.startswith("wait"):
+            await gate.wait()
+
+    m = Manager(runner)
+    m.configure("a", concurrency=1)
+    try:
+        done_turn = m.submit("a", prompt="done", title="Done Turn", cwd=str(tmp_path))
+        await m.result("a", done_turn["id"], wait_sec=1)
+        run_turn = m.submit("a", prompt="wait-1", title="Run Turn", cwd=str(tmp_path))
+        await asyncio.sleep(0)
+        q_turn = m.submit("a", prompt="wait-2", title="Queued Turn", cwd=str(tmp_path))
+        q_rev = m.submit_review("a", title="Queued Review", cwd=str(tmp_path))
+
+        plain = m.list("a")
+        assert set(plain) == {"concurrency", "jobs"}
+        assert [j["id"] for j in plain["jobs"]] == [done_turn["id"], run_turn["id"], q_turn["id"], q_rev["id"]]
+
+        queued_only = m.list("a", statuses=["queued"])
+        assert [j["id"] for j in queued_only["jobs"]] == [q_turn["id"], q_rev["id"]]
+        assert queued_only["total_jobs"] == 4
+        assert queued_only["matched_jobs"] == 2
+        assert queued_only["has_more"] is False
+
+        rev_only = m.list("a", job_kind="review")
+        assert [j["id"] for j in rev_only["jobs"]] == [q_rev["id"]]
+        assert rev_only["matched_jobs"] == 1
+
+        paged = m.list("a", order="desc", offset=1, limit=2)
+        assert [j["id"] for j in paged["jobs"]] == [q_turn["id"], run_turn["id"]]
+        assert paged["total_jobs"] == 4
+        assert paged["matched_jobs"] == 4
+        assert paged["has_more"] is True
+
+        for kwargs in (
+            {"statuses": []},
+            {"statuses": "queued"},
+            {"statuses": ["invalid"]},
+            {"job_kind": "other"},
+            {"order": "newest"},
+            {"offset": -1},
+            {"offset": True},
+            {"limit": 0},
+            {"limit": 33},
+            {"limit": True},
+        ):
+            with pytest.raises(ValueError):
+                m.list("a", **kwargs)
+
+        gate.set()
+    finally:
+        await m.shutdown()
+
+
+async def test_cancel_many_concurrency_and_queue_race(tmp_path):
+    entered = []
+    cleanup_started = asyncio.Event()
+    release_cleanup = asyncio.Event()
+    gates = {}
+
+    async def runner(job):
+        entered.append(job.prompt)
+        job.status = "running"
+        if job.prompt == "done":
+            return
+        if job.prompt == "cleanup-lock":
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleanup_started.set()
+                await release_cleanup.wait()
+        gates[job.prompt] = asyncio.Event()
+        await gates[job.prompt].wait()
+
+    m = Manager(runner)
+    m.configure("a", concurrency=2)
+    try:
+        done = m.submit("a", prompt="done", cwd=str(tmp_path))
+        await m.result("a", done["id"], wait_sec=1)
+
+        r1 = m.submit("a", prompt="r1", cwd=str(tmp_path))
+        r2 = m.submit("a", prompt="r2", cwd=str(tmp_path))
+        await asyncio.sleep(0)
+        q1 = m.submit("a", prompt="q1", cwd=str(tmp_path))
+        q2 = m.submit("a", prompt="q2", cwd=str(tmp_path))
+
+        # Validation failures must be atomic and leave active jobs untouched.
+        other = m.submit("b", prompt="other", cwd=str(tmp_path))
+        await asyncio.sleep(0)
+        for bad in ([], "not-a-list", [""], [r1["id"], "missing"], [r1["id"], other["id"]]):
+            with pytest.raises(ValueError):
+                await m.cancel_many("a", bad)
+        assert m.get_job("a", r1["id"]).status == "running"
+        assert m.get_job("a", q1["id"]).status == "queued"
+
+        batch = await m.cancel_many("a", [done["id"], r1["id"], q1["id"], r2["id"], r1["id"]])
+        assert "q1" not in entered
+        assert [item["id"] for item in batch["cancelled"]] == [r1["id"], q1["id"], r2["id"]]
+        assert all(item["status"] == "cancelled" for item in batch["cancelled"])
+        assert [item["id"] for item in batch["already_terminal"]] == [done["id"]]
+        assert batch["already_terminal"][0]["status"] == "completed"
+
+        await asyncio.sleep(0)
+        assert "q2" in entered
+        assert m.get_job("a", q2["id"]).status == "running"
+        gates["q2"].set()
+        gates["other"].set()
+        await m.result("a", q2["id"], wait_sec=1)
+
+        # Cancelling caller task awaiting cancel_many must not interrupt job cleanup.
+        locked = m.submit("a", prompt="cleanup-lock", cwd=str(tmp_path))
+        await asyncio.sleep(0)
+        waiter = asyncio.create_task(m.cancel_many("a", [locked["id"]]))
+        await cleanup_started.wait()
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        assert not m.get_job("a", locked["id"]).done.is_set()
+        release_cleanup.set()
+        assert (await m.result("a", locked["id"], wait_sec=1))["status"] == "cancelled"
+    finally:
+        await m.shutdown()

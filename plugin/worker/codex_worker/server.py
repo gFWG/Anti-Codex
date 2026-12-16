@@ -23,10 +23,12 @@ from .jobs import (
     DEFAULT_SETTINGS,
     MAX_CHAT_JOBS,
     MAX_CONCURRENCY,
+    MAX_EVENTS,
     MAX_IMAGES,
     MAX_JOBS,
     MAX_TIMEOUT_SEC,
     MAX_WAIT_SEC,
+    VALID_STATUSES,
     Manager,
 )
 from .store import StateStore
@@ -35,6 +37,16 @@ from .store import StateStore
 manager = Manager(run_job)
 catalog = ModelCatalog()
 EffortStr = Annotated[str, Field(min_length=1, max_length=100)]
+JobStatus = Literal[
+    "queued",
+    "starting",
+    "running",
+    "completed",
+    "failed",
+    "cancelled",
+    "timed_out",
+    "interrupted",
+]
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 REVIEW_READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=False, openWorldHint=False)
@@ -408,12 +420,43 @@ async def codex_review(
 
 @mcp.tool(annotations=READ_ONLY)
 @_surface_tool_errors
-async def codex_list(ctx: Context) -> dict:
-    """Read-only list of compact job summaries and current concurrency for this conversation (up to 32 recent jobs) without opening or updating the monitor side panel. Each summary includes resumable and, while active, last_activity_age_sec."""
+async def codex_list(
+    ctx: Context,
+    statuses: Annotated[
+        Annotated[list[JobStatus], Field(min_length=1, max_length=len(VALID_STATUSES))] | None,
+        Field(description="Optional list of job statuses to include."),
+    ] = None,
+    job_kind: Annotated[
+        Literal["turn", "review"] | None,
+        Field(description="Optional job kind filter: 'turn' or 'review'."),
+    ] = None,
+    order: Annotated[
+        Literal["asc", "desc"],
+        Field(description="Sort order by creation time: 'asc' (oldest first, default) or 'desc' (newest first)."),
+    ] = "asc",
+    offset: Annotated[
+        int,
+        Field(ge=0, description="Number of matched jobs to skip."),
+    ] = 0,
+    limit: Annotated[
+        Annotated[int, Field(ge=1, le=MAX_CHAT_JOBS)] | None,
+        Field(description="Maximum number of jobs to return (1-32)."),
+    ] = None,
+) -> dict:
+    """Read-only list of compact job summaries and current concurrency for this conversation (up to 32 recent jobs) without opening or updating the monitor side panel.
+    Each summary includes resumable and, while active, last_activity_age_sec.
+    Supports optional filtering by statuses and job_kind, ordering (asc/desc), and offset/limit slicing."""
     chat = optional_chat_id(ctx)
     if chat is None:
         return waiting_queue_state()
-    return manager.list(chat)
+    return manager.list(
+        chat,
+        statuses=statuses,
+        job_kind=job_kind,
+        order=order,
+        offset=offset,
+        limit=limit,
+    )
 
 
 @mcp.tool(annotations=IDEMPOTENT_WRITE)
@@ -487,8 +530,16 @@ async def codex_result(
     ] = 0,
     include_events: Annotated[
         bool,
-        Field(description="When true, include recent bounded activity events (up to 100) and events_omitted count."),
+        Field(description="When true, include recent bounded activity events (up to 100), next_event_index, and events_omitted count."),
     ] = False,
+    since_event_index: Annotated[
+        Annotated[int, Field(ge=0)] | None,
+        Field(description="Single job_id only. Return only events at or after this 0-based event index (from next_event_index). Mutually exclusive with tail_events; implies include_events=true."),
+    ] = None,
+    tail_events: Annotated[
+        Annotated[int, Field(ge=1, le=MAX_EVENTS)] | None,
+        Field(description="Single job_id only. Return only the latest N events (1-100). Mutually exclusive with since_event_index; implies include_events=true."),
+    ] = None,
     include_diff: Annotated[
         bool,
         Field(description="When true on a single job_id query, include the bounded native unified diff (up to 128 KiB) and diff_truncated flag. Rejected when job_ids is used."),
@@ -500,9 +551,11 @@ async def codex_result(
 ) -> dict:
     """Wait for and read job output, error, changed files, and live/final token usage.
     Pass exactly one of job_id (single job detail) or job_ids (wait until any watched job finishes,
-    returning ready details and pending summaries). wait_sec supports up to 120s. include_diff and
-    include_commands apply to single job_id queries only. status, health (normal, retrying, quiet,
-    checking), and job_kind are stable English enums; activity and events[].text are localized UI strings.
+    returning ready details and pending summaries). wait_sec supports up to 120s. On single job_id
+    queries, use include_events=true, since_event_index (with returned next_event_index), or
+    tail_events for activity logs, and include_diff/include_commands for diff and shell commands.
+    status, health (normal, retrying, quiet, checking), and job_kind are stable English enums;
+    activity and events[].text are localized UI strings.
     """
     chat = optional_chat_id(ctx)
     if chat is None:
@@ -517,6 +570,8 @@ async def codex_result(
             include_events=include_events,
             include_diff=include_diff,
             include_commands=include_commands,
+            since_event_index=since_event_index,
+            tail_events=tail_events,
         )
     return await manager.result(
         chat,
@@ -525,6 +580,8 @@ async def codex_result(
         include_events=include_events,
         include_diff=include_diff,
         include_commands=include_commands,
+        since_event_index=since_event_index,
+        tail_events=tail_events,
     )
 
 
@@ -533,14 +590,24 @@ async def codex_result(
 async def codex_cancel(
     ctx: Context,
     job_id: Annotated[
-        str,
-        Field(min_length=1, max_length=64, description="Job ID in this conversation to cancel (queued) or interrupt (running)."),
-    ],
+        Annotated[str, Field(min_length=1, max_length=64)] | None,
+        Field(description="Single Job ID in this conversation to cancel (queued) or interrupt (running). Mutually exclusive with job_ids."),
+    ] = None,
+    job_ids: Annotated[
+        Annotated[list[Annotated[str, Field(min_length=1, max_length=64)]], Field(min_length=1, max_length=MAX_CHAT_JOBS)] | None,
+        Field(description="Multiple Job IDs to cancel concurrently (1-32). Mutually exclusive with job_id."),
+    ] = None,
 ) -> dict:
-    """Remove a queued job or interrupt a running job in this conversation. Idempotent for terminal jobs; returns the job summary with cancelled (bool) and already_terminal (bool)."""
+    """Remove queued job(s) or interrupt running job(s) in this conversation.
+    Specify exactly one of job_id (idempotent for terminal jobs; returns summary with cancelled and
+    already_terminal booleans) or job_ids (cancels concurrently and returns {"cancelled": [...], "already_terminal": [...]})."""
     chat = optional_chat_id(ctx)
     if chat is None:
         return missing_conversation_result()
+    if (job_id is None) == (job_ids is None):
+        raise ValueError("Specify exactly one of job_id or job_ids")
+    if job_ids is not None:
+        return await manager.cancel_many(chat, job_ids)
     return await manager.cancel(chat, job_id)
 
 

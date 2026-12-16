@@ -479,3 +479,56 @@ async def test_tool_validation_and_state_errors_are_not_masked_over_stdio(tmp_pa
             assert res.is_error is True, (tool_name, res)
             assert res.structured_content is None, (tool_name, res)
             assert res.content and expected_substring in res.content[0].text, (tool_name, res.content)
+
+
+async def test_list_result_events_and_batch_cancel_tools(isolated_manager, tmp_path):
+    mgr, gates = isolated_manager
+    ctx = make_ctx("chat-41-43")
+
+    tools = {tool.name: tool for tool in await server.mcp.list_tools()}
+    list_props = tools["codex_list"].input_schema["properties"]
+    for key in ("statuses", "job_kind", "order", "offset", "limit"):
+        assert key in list_props
+    result_props = tools["codex_result"].input_schema["properties"]
+    for key in ("since_event_index", "tail_events"):
+        assert key in result_props
+    cancel_props = tools["codex_cancel"].input_schema["properties"]
+    assert "job_id" in cancel_props and "job_ids" in cancel_props
+    assert "cancel_all_active" not in cancel_props
+
+    done = await server.codex_run(ctx, prompt="fast", cwd=str(tmp_path), wait_sec=1)
+    assert done["status"] == "completed"
+
+    w1 = await server.codex_run(ctx, prompt="wait", cwd=str(tmp_path))
+    w2 = await server.codex_run(ctx, prompt="wait", cwd=str(tmp_path))
+    await asyncio.sleep(0)
+
+    job1 = mgr.get_job("chat-41-43", w1["id"])
+    first_events = await server.codex_result(ctx, job_id=w1["id"], include_events=True)
+    cursor = first_events["next_event_index"]
+    job1.note("step-a")
+    job1.note("step-b")
+    inc = await server.codex_result(ctx, job_id=w1["id"], since_event_index=cursor)
+    assert [ev["text"] for ev in inc["events"]] == ["step-a", "step-b"]
+    assert inc["events_truncated_before_cursor"] is False
+    tail = await server.codex_result(ctx, job_id=w1["id"], tail_events=1)
+    assert [ev["text"] for ev in tail["events"]] == ["step-b"]
+
+    filtered = await server.codex_list(ctx, statuses=["running"], order="desc", offset=0, limit=1)
+    assert [item["id"] for item in filtered["jobs"]] == [w2["id"]]
+    assert filtered["total_jobs"] == 3
+    assert filtered["matched_jobs"] == 2
+    assert filtered["has_more"] is True
+
+    with pytest.raises(ToolError, match="exactly one"):
+        await server.codex_cancel(ctx)
+    with pytest.raises(ToolError, match="exactly one"):
+        await server.codex_cancel(ctx, job_id=w1["id"], job_ids=[w2["id"]])
+
+    single_cancel = await server.codex_cancel(ctx, job_id=w1["id"])
+    assert single_cancel["id"] == w1["id"]
+    assert single_cancel["status"] == "cancelled"
+
+    batch_cancel = await server.codex_cancel(ctx, job_ids=[done["id"], w2["id"]])
+    assert [item["id"] for item in batch_cancel["cancelled"]] == [w2["id"]]
+    assert [item["id"] for item in batch_cancel["already_terminal"]] == [done["id"]]

@@ -35,11 +35,11 @@ agy plugin list
 | --- | --- |
 | `codex_run` | 传入指令及已存在的绝对工作目录，默认立即返回 Job ID。可指定标题、模型、任意模型支持的推理强度（如 `persistent`）、权限、硬超时 `timeout_sec`、`output_schema`（JSON Schema 约束最终输出）和 `images`（最多 8 张本机图片绝对路径）；传入 `wait_sec`（0–120 秒）可同步等待短任务完成，超时未完则返回运行中详情且不会取消后台任务。传入原生 `thread_id` 可继续上一次会话，传入 `fork_thread_id` 可从已有会话分叉出独立线程并行探索（两者互斥）；设置 `ephemeral: true` 可创建不落盘的临时会话（`resumable: false`，不可续接/分叉）。 |
 | `codex_review` | 专职只读原生代码审查（`review/start`），支持 `uncommitted_changes`（无需额外目标参数）、`base_branch`（必填 `branch`）、`commit`（必填 `sha`，可选 `commit_title`）和 `custom`（必填 `instructions`）四种审查目标，同样支持 `wait_sec`、`thread_id` 与队列并发。未指定 `thread_id` 时默认使用 `ephemeral: true`（不留档，传 `ephemeral: false` 可保留会话供后续续聊或分叉）；不支持 `codex_steer`，`token_usage` 可能为 `null`。 |
-| `codex_list` | 只读查看本聊天的任务摘要（含 `resumable`、实时 `token_usage`、健康状态 `health` 与活跃任务 `last_activity_age_sec`），返回当前 `concurrency` 与 `jobs`，不会唤起侧栏。 |
-| `codex_result` | 传入单个 `job_id` 或多个 `job_ids`（二选一），等待并读取输出、错误、文件变更（含增删行数）、`has_diff`、`has_shell_commands`、`command_count`、`resumable`、`last_activity_age_sec` 及 Token 用量。`wait_sec` 支持最多 120 秒；传入 `job_ids` 时任一任务完成即刻返回 `ready` 与 `pending`。`include_events`（附带 `events` 与 `events_omitted`）、`include_diff`、`include_commands`（后两项仅限单任务，支持识别常见 PowerShell 读取/列目录/搜索动作）可按需开启。`status`、`health`（`normal`/`retrying`/`quiet`/`checking`）与 `job_kind` 为英文枚举，`activity` 与事件文本为中文界面提示。 |
+| `codex_list` | 只读查看本聊天的任务摘要（含 `resumable`、实时 `token_usage`、健康状态 `health` 与活跃任务 `last_activity_age_sec`），返回当前 `concurrency` 与 `jobs`，不会唤起侧栏。支持可选的 `statuses`、`job_kind` 过滤与 `order`、`offset`、`limit` 排序切片。 |
+| `codex_result` | 传入单个 `job_id` 或多个 `job_ids`（二选一），等待并读取输出、错误、文件变更（含增删行数）、`has_diff`、`has_shell_commands`、`command_count`、`resumable`、`last_activity_age_sec` 及 Token 用量。`wait_sec` 支持最多 120 秒；传入 `job_ids` 时任一任务完成即刻返回 `ready` 与 `pending`。`include_events`（附带 `events`、`next_event_index` 与 `events_omitted`）、`since_event_index`（配合 `next_event_index` 增量拉取）、`tail_events`、`include_diff`、`include_commands`（增量事件及 diff/命令仅限单任务，支持识别常见 PowerShell 读取/列目录/搜索动作）可按需开启。`status`、`health`（`normal`/`retrying`/`quiet`/`checking`）与 `job_kind` 为英文枚举，`activity` 与事件文本为中文界面提示。 |
 | `codex_history` | 供侧栏分页读取当前 Job 对应的会话历史。 |
 | `codex_diff` | 供侧栏按需分块读取当前 Job 记录的 unified diff 预览。 |
-| `codex_cancel` | 取消排队任务，或中断正在运行的原生 Turn；对已结束任务幂等，额外返回 `cancelled` 与 `already_terminal` 布尔标记。 |
+| `codex_cancel` | 传入单个 `job_id` 或多个 `job_ids`（二选一），取消排队任务或中断正在运行的原生 Turn。单任务模式对已结束任务幂等，额外返回 `cancelled` 与 `already_terminal` 布尔标记；批量模式并发中断并返回 `cancelled` 与 `already_terminal` 列表。 |
 | `codex_steer` | 给正在运行的原生 Turn 追加指令。若 30 秒内未收到确认，可查看原任务的活动；同一时间只发送一条待确认的指令，原生审查任务不支持此操作。 |
 | `codex_monitor` | 打开或刷新当前聊天的侧栏（`aux_pane`），返回摘要文本（`content`）与队列快照（`structuredContent`）。任务页约每 5 秒从 Worker 内存读取快照，轮询不调用模型。 |
 | `codex_settings` | 读取或部分更新当前聊天的默认值（`model`、`effort`、`concurrency`、`default_timeout_sec`；省略字段保持不变，`model` 和 `effort` 可传 `null` 交由 Codex 决定），并始终附带实际生效的 `effective_model` 与 `effective_effort`。 |

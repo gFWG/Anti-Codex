@@ -40,6 +40,16 @@ MAX_IMAGE_BYTES = 20 * 1024 * 1024
 SUPPORTED_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
 MAX_OUTPUT_SCHEMA_BYTES = 64 * 1024
 VALID_JOB_KINDS = ("turn", "review")
+VALID_STATUSES = (
+    "queued",
+    "starting",
+    "running",
+    "completed",
+    "failed",
+    "cancelled",
+    "timed_out",
+    "interrupted",
+)
 STEER_ACK_TIMEOUT = 30
 _UNSET = object()
 
@@ -52,6 +62,16 @@ def _validate_wait_sec(wait_sec: float) -> float:
 
 def _round_ts(value):
     return round(value, 3) if isinstance(value, float) else value
+
+
+def _validate_job_ids(job_ids) -> list[str]:
+    if isinstance(job_ids, (str, bytes)) or not isinstance(job_ids, (list, tuple)):
+        raise ValueError("job_ids must be a non-empty list of job IDs")
+    cleaned_ids = [_text(raw, "job_ids item", 64, True) for raw in job_ids]
+    unique_ids = list(dict.fromkeys(cleaned_ids))
+    if not 1 <= len(unique_ids) <= MAX_CHAT_JOBS:
+        raise ValueError(f"job_ids must contain between 1 and {MAX_CHAT_JOBS} unique job IDs")
+    return unique_ids
 
 
 def _truncate_utf8(text: str, max_bytes: int) -> tuple[str, bool]:
@@ -948,10 +968,43 @@ class Manager:
         self._save_settings(chat, settings)
         return asdict(settings)
 
-    def list(self, chat):
+    def list(self, chat, *, statuses=None, job_kind=None, order="asc", offset=0, limit=None):
         chat = self._chat(chat)
+        status_set = None
+        if statuses is not None:
+            if isinstance(statuses, (str, bytes)) or not isinstance(statuses, (list, tuple)) or not statuses:
+                raise ValueError("statuses must be a non-empty list of valid statuses")
+            invalid = [s for s in statuses if not isinstance(s, str) or s not in VALID_STATUSES]
+            if invalid:
+                raise ValueError(f"invalid status: {invalid[0]}")
+            status_set = set(statuses)
+        if job_kind is not None and job_kind not in VALID_JOB_KINDS:
+            raise ValueError("invalid job_kind")
+        if order not in ("asc", "desc"):
+            raise ValueError("order must be 'asc' or 'desc'")
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValueError("offset must be a non-negative integer")
+        if limit is not None and (
+            isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_CHAT_JOBS
+        ):
+            raise ValueError(f"limit must be an integer between 1 and {MAX_CHAT_JOBS}")
+
         settings = self.preferences.get(chat, DEFAULT_SETTINGS)
-        return {"concurrency": settings.concurrency, "jobs": [j.summary() for j in self.queues.get(chat, [])]}
+        all_jobs = list(self.queues.get(chat, []))
+        matched = [
+            j
+            for j in all_jobs
+            if (status_set is None or j.status in status_set) and (job_kind is None or j.job_kind == job_kind)
+        ]
+        if order == "desc":
+            matched.reverse()
+        page = matched[offset : offset + limit] if limit is not None else matched[offset:]
+        payload = {"concurrency": settings.concurrency, "jobs": [j.summary() for j in page]}
+        if statuses is not None or job_kind is not None or order != "asc" or offset != 0 or limit is not None:
+            payload["total_jobs"] = len(all_jobs)
+            payload["matched_jobs"] = len(matched)
+            payload["has_more"] = (offset + len(page)) < len(matched)
+        return payload
 
     def _schedule(self):
         if self.closed:
@@ -1033,7 +1086,19 @@ class Manager:
         include_events=True,
         include_diff=False,
         include_commands=False,
+        since_event_index=None,
+        tail_events=None,
     ):
+        if since_event_index is not None and (
+            isinstance(since_event_index, bool) or not isinstance(since_event_index, int) or since_event_index < 0
+        ):
+            raise ValueError("since_event_index must be a non-negative integer")
+        if tail_events is not None and (
+            isinstance(tail_events, bool) or not isinstance(tail_events, int) or not 1 <= tail_events <= MAX_EVENTS
+        ):
+            raise ValueError(f"tail_events must be an integer between 1 and {MAX_EVENTS}")
+        if since_event_index is not None and tail_events is not None:
+            raise ValueError("Cannot specify both since_event_index and tail_events")
         job = self.get_job(chat, job_id)
         wait = _validate_wait_sec(wait_sec)
         if wait and not job.done.is_set():
@@ -1042,9 +1107,25 @@ class Manager:
             except TimeoutError:
                 pass
         detail = job.detail()
-        if not include_events:
+        want_events = include_events or since_event_index is not None or tail_events is not None
+        if not want_events:
             detail.pop("events", None)
             detail.pop("events_omitted", None)
+        else:
+            base_index = job.events_omitted
+            all_events = detail["events"]
+            next_event_index = base_index + len(all_events)
+            if since_event_index is not None:
+                start = max(0, since_event_index - base_index)
+                detail["events"] = all_events[start:]
+                detail["next_event_index"] = next_event_index
+                detail["events_truncated_before_cursor"] = since_event_index < base_index
+            elif tail_events is not None:
+                detail["events"] = all_events[-tail_events:]
+                detail["next_event_index"] = next_event_index
+            else:
+                detail["events"] = all_events
+                detail["next_event_index"] = next_event_index
         if include_commands:
             detail["commands"] = list(job.commands)
             detail["commands_omitted"] = job.commands_omitted
@@ -1063,19 +1144,16 @@ class Manager:
         include_events=False,
         include_diff=False,
         include_commands=False,
+        since_event_index=None,
+        tail_events=None,
     ) -> dict:
         chat = self._chat(chat)
         if include_diff or include_commands:
             raise ValueError("include_diff and include_commands are only supported for a single job_id")
+        if since_event_index is not None or tail_events is not None:
+            raise ValueError("since_event_index and tail_events are only supported for a single job_id")
         wait = _validate_wait_sec(wait_sec)
-        if isinstance(job_ids, (str, bytes)) or not isinstance(job_ids, (list, tuple)):
-            raise ValueError("job_ids must be a non-empty list of job IDs")
-        cleaned_ids = []
-        for raw in job_ids:
-            cleaned_ids.append(_text(raw, "job_ids item", 64, True))
-        unique_ids = list(dict.fromkeys(cleaned_ids))
-        if not 1 <= len(unique_ids) <= MAX_CHAT_JOBS:
-            raise ValueError(f"job_ids must contain between 1 and {MAX_CHAT_JOBS} unique job IDs")
+        unique_ids = _validate_job_ids(job_ids)
 
         watched = [self.get_job(chat, jid) for jid in unique_ids]
         if wait and all(not job.done.is_set() for job in watched):
@@ -1129,6 +1207,44 @@ class Manager:
         self._request_cancel(job, "cancelled")
         await asyncio.shield(job.done.wait())
         return job.summary() | {"cancelled": job.status == "cancelled", "already_terminal": already_terminal}
+
+    async def cancel_many(self, chat, job_ids) -> dict:
+        chat = self._chat(chat)
+        unique_ids = _validate_job_ids(job_ids)
+        targets = [self.get_job(chat, jid) for jid in unique_ids]
+        already_terminal_ids = {
+            j.id for j in targets if j.done.is_set() or j.status in TERMINAL_MESSAGES
+        }
+        to_cancel = [j for j in targets if j.id not in already_terminal_ids]
+
+        # Cancel queued jobs before active ones so _schedule() cannot promote a job in this batch.
+        cancelled_queued = False
+        for job in to_cancel:
+            if job.status == "queued" and not job.done.is_set() and not job.cancel_reason:
+                job.cancel_reason = "cancelled"
+                job.status = "cancelled"
+                job.finish()
+                self._persist_job(job)
+                cancelled_queued = True
+        for job in to_cancel:
+            if job.id not in already_terminal_ids and not job.done.is_set():
+                self._request_cancel(job, "cancelled")
+        if cancelled_queued:
+            self._schedule()
+        if to_cancel:
+            await asyncio.gather(*(asyncio.shield(job.done.wait()) for job in to_cancel))
+
+        cancelled = [
+            j.summary()
+            for j in targets
+            if j.id not in already_terminal_ids and j.status == "cancelled"
+        ]
+        already_terminal = [
+            j.summary()
+            for j in targets
+            if j.id in already_terminal_ids or j.status != "cancelled"
+        ]
+        return {"cancelled": cancelled, "already_terminal": already_terminal}
 
     async def steer(self, chat, job_id, instruction):
         job = self.get_job(chat, job_id)
