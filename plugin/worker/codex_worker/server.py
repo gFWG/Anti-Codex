@@ -3,7 +3,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from importlib.resources import files
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import anyio
 from mcp.server import MCPServer
@@ -20,6 +20,7 @@ from .jobs import (
     DEFAULT_SETTINGS,
     MAX_CHAT_JOBS,
     MAX_CONCURRENCY,
+    MAX_IMAGES,
     MAX_JOBS,
     MAX_TIMEOUT_SEC,
     MAX_WAIT_SEC,
@@ -33,6 +34,7 @@ catalog = ModelCatalog()
 EffortStr = Annotated[str, Field(min_length=1, max_length=100)]
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
+REVIEW_READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=False, openWorldHint=False)
 IDEMPOTENT_WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 NON_IDEMPOTENT_WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
 EXEC_WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
@@ -211,14 +213,24 @@ async def codex_run(
     sandbox: Literal["read-only", "workspace-write"] = "read-only",
     timeout_sec: Annotated[int, Field(ge=1, le=MAX_TIMEOUT_SEC)] | None = None,
     thread_id: str | None = None,
+    fork_thread_id: str | None = None,
+    ephemeral: bool = False,
+    output_schema: Annotated[
+        dict[str, Any] | None,
+        Field(description="Optional JSON Schema object constraining the final assistant output for this turn."),
+    ] = None,
+    images: Annotated[
+        list[Annotated[str, Field(min_length=1, max_length=4096)]],
+        Field(min_length=1, max_length=MAX_IMAGES, description="Optional absolute local image file paths (up to 8)."),
+    ] | None = None,
     wait_sec: Annotated[float, Field(ge=0, le=MAX_WAIT_SEC)] = 0,
 ) -> dict:
     """Queue a Codex task and return its Job ID immediately when wait_sec is 0.
     Opt into workspace-write for edits. New tasks use this chat's model and effort defaults
-    when applicable. Pass a native thread_id to continue a previous session. Timeout is a
-    hard limit from dispatch; omit timeout_sec to use the chat default (initially 24 hours).
-    Pass wait_sec (up to 120s) to wait synchronously for short tasks; if it does not finish
-    in time, returns the running job details without cancelling it.
+    when applicable. Pass thread_id to continue a session, or fork_thread_id to branch from
+    an existing session. Set ephemeral=true for throwaway tasks that should not persist.
+    Optionally pass output_schema (JSON Schema) and local image paths. Pass wait_sec
+    (up to 120s) to wait synchronously without cancelling on timeout.
     """
     chat = optional_chat_id(ctx)
     if chat is None:
@@ -226,7 +238,52 @@ async def codex_run(
     return await manager.submit_and_wait(
         chat, prompt=prompt, cwd=cwd, title=title, model=model,
         effort=effort, sandbox=sandbox, timeout_sec=timeout_sec,
-        thread_id=thread_id, wait_sec=wait_sec,
+        thread_id=thread_id, fork_thread_id=fork_thread_id,
+        ephemeral=ephemeral, output_schema=output_schema,
+        images=images, wait_sec=wait_sec,
+    )
+
+
+@mcp.tool(annotations=REVIEW_READ_ONLY)
+async def codex_review(
+    ctx: Context,
+    cwd: Annotated[str, Field(description="Existing absolute working directory on this computer.")],
+    target_type: Literal["uncommitted_changes", "base_branch", "commit", "custom"] = "uncommitted_changes",
+    branch: Annotated[str, Field(min_length=1, max_length=256)] | None = None,
+    sha: Annotated[str, Field(min_length=1, max_length=128)] | None = None,
+    commit_title: Annotated[str, Field(min_length=1, max_length=200)] | None = None,
+    instructions: Annotated[str, Field(min_length=1, max_length=100000)] | None = None,
+    title: str | None = None,
+    model: str | None = None,
+    effort: EffortStr | None = None,
+    thread_id: str | None = None,
+    ephemeral: bool | None = None,
+    timeout_sec: Annotated[int, Field(ge=1, le=MAX_TIMEOUT_SEC)] | None = None,
+    wait_sec: Annotated[float, Field(ge=0, le=MAX_WAIT_SEC)] = 0,
+) -> dict:
+    """Queue a native read-only Codex code review (review/start) for uncommitted changes,
+    a base branch diff, a specific commit, or custom review instructions.
+    Defaults to an ephemeral thread when thread_id is omitted so throwaway reviews do not
+    persist; pass ephemeral=false to keep the review thread for follow-up or forking.
+    """
+    chat = optional_chat_id(ctx)
+    if chat is None:
+        return missing_conversation_result()
+    return await manager.submit_review_and_wait(
+        chat,
+        cwd=cwd,
+        target_type=target_type,
+        branch=branch,
+        sha=sha,
+        commit_title=commit_title,
+        instructions=instructions,
+        title=title,
+        model=model,
+        effort=effort,
+        thread_id=thread_id,
+        ephemeral=ephemeral,
+        timeout_sec=timeout_sec,
+        wait_sec=wait_sec,
     )
 
 

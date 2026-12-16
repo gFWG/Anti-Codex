@@ -496,6 +496,101 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(closed.is_set())
         self.assertFalse(runtime._install_lock.locked())
 
+    async def test_fork_ephemeral_images_output_schema_and_review(self):
+        # 1. Fork + ephemeral + images + output_schema
+        schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "additionalProperties": False}
+        job = Job()
+        job.model = None
+        job.effort = None
+        job.fork_thread_id = "11111111-1111-4111-8111-111111111111"
+        job.forked_from_thread_id = job.fork_thread_id
+        job.ephemeral = True
+        job.images = ("/tmp/a.png", "/tmp/b.jpg")
+        job.output_schema = schema
+
+        handle = Handle([event("turn/completed", turn=NS(id="turn", status="completed", error=None))])
+        client = Client(handle)
+        client.id = "forked-thread-id"
+        client._client = NS()
+
+        async def low_fork(thread_id, **kwargs):
+            return NS(model="gpt-6.3-astra", reasoning_effort=NS(value="high"), thread=NS(id="forked-thread-id"))
+
+        client._client.thread_fork = low_fork
+
+        async def api_fork(thread_id, **kwargs):
+            client.forked = (thread_id, kwargs)
+            await client._client.thread_fork(thread_id, **kwargs)
+            return client
+
+        client.thread_fork = api_fork
+        captured_turn = {}
+
+        async def api_turn(prompt, **kwargs):
+            captured_turn["input"] = prompt
+            captured_turn["kwargs"] = kwargs
+            return handle
+
+        client.turn = api_turn
+
+        with patch.object(backend.runtime, "prepare_runtime"), \
+             patch.object(backend, "AsyncCodex", return_value=client):
+            await backend.run_job(job)
+
+        self.assertEqual(client.forked[0], "11111111-1111-4111-8111-111111111111")
+        self.assertIs(client.forked[1]["ephemeral"], True)
+        self.assertEqual(job.thread_id, "forked-thread-id")
+        self.assertEqual((job.model, job.effort), ("gpt-6.3-astra", "high"))
+        self.assertEqual(
+            captured_turn["input"],
+            [backend.TextInput("hello"), backend.LocalImageInput("/tmp/a.png"), backend.LocalImageInput("/tmp/b.jpg")],
+        )
+        self.assertEqual(captured_turn["kwargs"]["output_schema"], schema)
+
+        # 2. Ephemeral disconnect skips _read_saved_result.
+        eph_job = Job()
+        eph_job.ephemeral = True
+        eph_handle = Handle([RuntimeError("stream dropped")])
+        eph_handle.stream = AsyncMock(side_effect=RuntimeError("dropped"))
+
+        async def broken_stream():
+            if False:
+                yield None
+            raise RuntimeError("dropped")
+
+        eph_handle.stream = broken_stream
+        eph_client = Client(eph_handle)
+        with patch.object(backend.runtime, "prepare_runtime"), \
+             patch.object(backend, "AsyncCodex", return_value=eph_client), \
+             patch.object(backend, "_read_saved_result") as read_saved:
+            with self.assertRaisesRegex(RuntimeError, "临时会话连接中断"):
+                await backend.run_job(eph_job)
+        read_saved.assert_not_called()
+
+        # 3. Native review passes model_reasoning_effort and captures exitedReviewMode.
+        rev_job = Job()
+        rev_job.job_kind = "review"
+        rev_job.sandbox = "read-only"
+        rev_job.ephemeral = True
+        rev_job.effort = "high"
+        rev_job.review_target = {"type": "uncommittedChanges"}
+        rev_handle = Handle([
+            event("item/started", item=NS(root=item("enteredReviewMode", review="uncommitted changes"))),
+            event("item/completed", item=NS(root=item("exitedReviewMode", review="Looks clean."))),
+            event("turn/completed", turn=NS(id="turn", status="completed", error=None)),
+        ])
+        rev_client = Client(rev_handle)
+        with patch.object(backend.runtime, "prepare_runtime"), \
+             patch.object(backend, "AsyncCodex", return_value=rev_client), \
+             patch.object(backend, "_start_review_turn", AsyncMock(return_value=rev_handle)) as start_rev:
+            await backend.run_job(rev_job)
+        self.assertEqual(rev_client.thread_options["config"], {"model_reasoning_effort": "high"})
+        self.assertIs(rev_client.thread_options["ephemeral"], True)
+        start_rev.assert_awaited_once_with(rev_client, "actual-thread", {"type": "uncommittedChanges"})
+        self.assertEqual(rev_job.output, "Looks clean.")
+        self.assertIn("开始代码审查：uncommitted changes", rev_job.notes)
+        self.assertIn("代码审查完成", rev_job.notes)
+
 
 if __name__ == "__main__": unittest.main()
 

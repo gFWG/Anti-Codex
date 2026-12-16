@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import time
 import uuid
@@ -34,6 +35,11 @@ MAX_OUTPUT = 100_000
 MAX_TIMEOUT_SEC = 86400
 MAX_WAIT_SEC = 120
 MAX_CONCURRENCY = 8
+MAX_IMAGES = 8
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
+SUPPORTED_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
+MAX_OUTPUT_SCHEMA_BYTES = 64 * 1024
+VALID_JOB_KINDS = ("turn", "review")
 STEER_ACK_TIMEOUT = 30
 _UNSET = object()
 
@@ -139,13 +145,94 @@ def _text(value, name, maximum, required=False):
     return value.strip()
 
 
-def _thread_id(value):
+def _thread_id(value, name="thread_id"):
     if value is None:
         return None
     try:
-        return str(uuid.UUID(_text(value, "thread_id", 512, True)))
+        return str(uuid.UUID(_text(value, name, 512, True)))
     except (ValueError, AttributeError):
-        raise ValueError("thread_id must be a UUID") from None
+        raise ValueError(f"{name} must be a UUID") from None
+
+
+def _validate_images(images) -> tuple[str, ...]:
+    if images is None:
+        return ()
+    if isinstance(images, (str, bytes)) or not isinstance(images, (list, tuple)):
+        raise ValueError("images must be a non-empty list of absolute image file paths")
+    if not 1 <= len(images) <= MAX_IMAGES:
+        raise ValueError(f"images must contain between 1 and {MAX_IMAGES} items")
+    resolved_paths: list[str] = []
+    for raw in images:
+        text = _text(raw, "images item", 4096, True)
+        path = Path(text)
+        if not path.is_absolute():
+            raise ValueError("images item must be an absolute path")
+        if not path.is_file():
+            raise ValueError(f"image file not found: {text}")
+        resolved = path.resolve(strict=True)
+        if not resolved.is_file():
+            raise ValueError(f"image file not found: {text}")
+        if resolved.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
+            raise ValueError(
+                f"unsupported image format {resolved.suffix or '(none)'}; "
+                f"supported: {', '.join(sorted(SUPPORTED_IMAGE_EXTENSIONS))}"
+            )
+        size = resolved.stat().st_size
+        if size <= 0 or size > MAX_IMAGE_BYTES:
+            raise ValueError(f"image file must be non-empty and at most {MAX_IMAGE_BYTES} bytes")
+        resolved_paths.append(str(resolved))
+    return tuple(resolved_paths)
+
+
+def _validate_output_schema(output_schema) -> dict | None:
+    if output_schema is None:
+        return None
+    if not isinstance(output_schema, dict):
+        raise ValueError("output_schema must be a JSON Schema object")
+    try:
+        raw = json.dumps(output_schema, allow_nan=False)
+    except (TypeError, ValueError):
+        raise ValueError("output_schema must be a JSON-serializable object") from None
+    if len(raw.encode("utf-8")) > MAX_OUTPUT_SCHEMA_BYTES:
+        raise ValueError(f"output_schema exceeds {MAX_OUTPUT_SCHEMA_BYTES} bytes")
+    return json.loads(raw)
+
+
+def _validate_review_target(
+    target_type: str,
+    *,
+    branch: str | None = None,
+    sha: str | None = None,
+    commit_title: str | None = None,
+    instructions: str | None = None,
+) -> tuple[dict, str]:
+    if target_type == "uncommitted_changes":
+        if any(v is not None for v in (branch, sha, commit_title, instructions)):
+            raise ValueError("uncommitted_changes does not accept branch, sha, commit_title, or instructions")
+        return {"type": "uncommittedChanges"}, "审查未提交改动"
+    if target_type == "base_branch":
+        if any(v is not None for v in (sha, commit_title, instructions)):
+            raise ValueError("base_branch does not accept sha, commit_title, or instructions")
+        cleaned_branch = _text(branch, "branch", 256, True)
+        return {"type": "baseBranch", "branch": cleaned_branch}, f"审查分支差异：{cleaned_branch}"
+    if target_type == "commit":
+        if any(v is not None for v in (branch, instructions)):
+            raise ValueError("commit does not accept branch or instructions")
+        cleaned_sha = _text(sha, "sha", 128, True)
+        cleaned_title = _text(commit_title, "commit_title", 200)
+        payload: dict = {"type": "commit", "sha": cleaned_sha}
+        if cleaned_title is not None:
+            payload["title"] = cleaned_title
+        return payload, f"审查提交：{cleaned_sha[:12]}"
+    if target_type == "custom":
+        if any(v is not None for v in (branch, sha, commit_title)):
+            raise ValueError("custom does not accept branch, sha, or commit_title")
+        cleaned_instructions = _text(instructions, "instructions", 100_000, True)
+        return (
+            {"type": "custom", "instructions": cleaned_instructions},
+            cleaned_instructions.splitlines()[0][:100],
+        )
+    raise ValueError("invalid target_type")
 
 
 def _workspace(path: Path) -> str:
@@ -177,6 +264,14 @@ class Job:
     timeout_sec: float
     thread_id: str | None
     path_key: str = field(repr=False)
+    job_kind: str = "turn"
+    ephemeral: bool = False
+    fork_thread_id: str | None = field(default=None, repr=False)
+    forked_from_thread_id: str | None = None
+    output_schema: dict | None = field(default=None, repr=False)
+    images: tuple[str, ...] = field(default=(), repr=False)
+    image_count: int = 0
+    review_target: dict | None = field(default=None, repr=False)
     initial_prompt: str = field(init=False, repr=False)
     turn_id: str | None = None
     turn: object | None = None
@@ -245,6 +340,9 @@ class Job:
             timeout_sec=record.timeout_sec,
             thread_id=record.thread_id,
             path_key=path_key,
+            job_kind=record.job_kind if record.job_kind in VALID_JOB_KINDS else "turn",
+            ephemeral=bool(record.ephemeral),
+            forked_from_thread_id=record.forked_from_thread_id,
             turn_id=record.turn_id,
             status=record.status,
             token_usage=record.token_usage,
@@ -393,6 +491,10 @@ class Job:
     def conflicts_with(self, other):
         if self.thread_id and other.thread_id and self.thread_id == _thread_id(other.thread_id):
             return True
+        if self.fork_thread_id and other.thread_id and self.fork_thread_id == _thread_id(other.thread_id):
+            return True
+        if other.fork_thread_id and self.thread_id and other.fork_thread_id == _thread_id(self.thread_id):
+            return True
         return self.sandbox == other.sandbox == "workspace-write" and _overlap(self.path_key, other.path_key)
 
     def finish(self):
@@ -400,6 +502,9 @@ class Job:
         if self.status != "completed":
             self.token_usage = None
         self.prompt = ""
+        self.output_schema = None
+        self.images = ()
+        self.review_target = None
         self.turn = None
         self.health = "normal"
         self.ended_at = time.time()
@@ -414,6 +519,12 @@ class Job:
             "last_event_at", "activity", "health", "last_native_event_at", "last_probe_at",
         )
         result = {name: getattr(self, name) for name in fields}
+        result["job_kind"] = self.job_kind
+        result["ephemeral"] = self.ephemeral
+        if self.forked_from_thread_id:
+            result["forked_from_thread_id"] = self.forked_from_thread_id
+        if self.image_count > 0:
+            result["image_count"] = self.image_count
         result["token_usage"] = self.token_usage
         result["elapsed_sec"] = max(0, end - self.started_at) if self.started_at else 0
         result["last_activity_age_sec"] = self._last_activity_age_sec(now)
@@ -524,24 +635,59 @@ class Manager:
         if self.store is not None:
             self.store.delete_job(old.id)
 
-    def submit(self, chat, *, prompt, cwd, title=None, model=None, effort=None, sandbox="read-only", timeout_sec=None, thread_id=None):
+    def _check_thread_ref(self, chat, ref_id: str | None) -> None:
+        if not ref_id:
+            return
+        for owner, entries in self.queues.items():
+            for existing in entries:
+                if existing.thread_id and _thread_id(existing.thread_id) == ref_id:
+                    if owner != chat:
+                        raise ValueError("thread belongs to another chat")
+                    if existing.ephemeral:
+                        raise ValueError("Cannot resume or fork an ephemeral thread")
+
+    def _enqueue(
+        self,
+        chat,
+        *,
+        prompt: str,
+        cwd: str,
+        title: str,
+        model: str | None,
+        effort: str | None,
+        sandbox: str,
+        timeout_sec: float | None,
+        thread_id: str | None,
+        fork_thread_id: str | None = None,
+        ephemeral: bool = False,
+        job_kind: str = "turn",
+        output_schema: dict | None = None,
+        images: tuple[str, ...] = (),
+        review_target: dict | None = None,
+    ) -> dict:
         if self.closed:
             raise ValueError("manager is shut down")
         asyncio.get_running_loop()
         chat = self._chat(chat)
-        _text(prompt, "prompt", 100_000, True)
         cwd = _text(cwd, "cwd", 4096, True)
         cwd_path = Path(cwd)
         if not cwd_path.is_absolute() or not cwd_path.is_dir():
             raise ValueError("cwd must be an absolute existing directory")
         cwd_path = cwd_path.resolve(strict=True)
         cwd = str(cwd_path)
-        title = _text(title, "title", 200) if title is not None else prompt.strip().splitlines()[0][:100]
         model = _text(model, "model", 200)
         effort = _text(effort, "effort", 100)
         thread_id = _thread_id(thread_id)
+        fork_thread_id = _thread_id(fork_thread_id, "fork_thread_id")
+        if thread_id and fork_thread_id:
+            raise ValueError("Cannot specify both thread_id and fork_thread_id")
+        if ephemeral and thread_id:
+            raise ValueError("ephemeral cannot be used when resuming an existing thread_id")
+        self._check_thread_ref(chat, thread_id)
+        self._check_thread_ref(chat, fork_thread_id)
+
         defaults = self.preferences.get(chat, DEFAULT_SETTINGS)
-        if thread_id is None:
+        if thread_id is None and fork_thread_id is None:
             model = model if model is not None else defaults.model
             if effort is None and model == defaults.model:
                 effort = defaults.effort
@@ -551,8 +697,7 @@ class Manager:
             timeout_sec = defaults.default_timeout_sec
         if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)) or not 1 <= timeout_sec <= MAX_TIMEOUT_SEC:
             raise ValueError(f"timeout_sec must be between 1 and {MAX_TIMEOUT_SEC}")
-        if thread_id and any(j.thread_id and _thread_id(j.thread_id) == thread_id and j.chat != chat for jobs in self.queues.values() for j in jobs):
-            raise ValueError("thread belongs to another chat")
+
         self._reserve_chat(chat)
         jobs = self.queues[chat]
         if len(jobs) >= MAX_CHAT_JOBS:
@@ -562,7 +707,16 @@ class Manager:
             self._evict(all_jobs)
         job = Job(
             uuid.uuid4().hex[:12], chat, prompt, cwd, title, model, effort, sandbox,
-            timeout_sec, thread_id, _workspace(cwd_path), _on_persist=self._persist_job,
+            timeout_sec, thread_id, _workspace(cwd_path),
+            job_kind=job_kind,
+            ephemeral=ephemeral,
+            fork_thread_id=fork_thread_id,
+            forked_from_thread_id=fork_thread_id,
+            output_schema=output_schema,
+            images=images,
+            image_count=len(images),
+            review_target=review_target,
+            _on_persist=self._persist_job,
         )
         job.note("等待运行")
         self.chat_updated_at[chat] = time.time()
@@ -571,6 +725,46 @@ class Manager:
         if job.status == "queued":
             self._persist_job(job)
         return job.summary()
+
+    def submit(
+        self,
+        chat,
+        *,
+        prompt,
+        cwd,
+        title=None,
+        model=None,
+        effort=None,
+        sandbox="read-only",
+        timeout_sec=None,
+        thread_id=None,
+        fork_thread_id=None,
+        ephemeral=False,
+        output_schema=None,
+        images=None,
+    ):
+        _text(prompt, "prompt", 100_000, True)
+        if type(ephemeral) is not bool:
+            raise ValueError("ephemeral must be a boolean")
+        resolved_title = _text(title, "title", 200) if title is not None else prompt.strip().splitlines()[0][:100]
+        validated_schema = _validate_output_schema(output_schema)
+        validated_images = _validate_images(images)
+        return self._enqueue(
+            chat,
+            prompt=prompt,
+            cwd=cwd,
+            title=resolved_title,
+            model=model,
+            effort=effort,
+            sandbox=sandbox,
+            timeout_sec=timeout_sec,
+            thread_id=thread_id,
+            fork_thread_id=fork_thread_id,
+            ephemeral=ephemeral,
+            job_kind="turn",
+            output_schema=validated_schema,
+            images=validated_images,
+        )
 
     async def submit_and_wait(
         self,
@@ -584,6 +778,10 @@ class Manager:
         sandbox="read-only",
         timeout_sec=None,
         thread_id=None,
+        fork_thread_id=None,
+        ephemeral=False,
+        output_schema=None,
+        images=None,
         wait_sec=0,
     ) -> dict:
         wait = _validate_wait_sec(wait_sec)
@@ -597,6 +795,103 @@ class Manager:
             sandbox=sandbox,
             timeout_sec=timeout_sec,
             thread_id=thread_id,
+            fork_thread_id=fork_thread_id,
+            ephemeral=ephemeral,
+            output_schema=output_schema,
+            images=images,
+        )
+        if not wait:
+            return summary
+        return await self.result(
+            chat,
+            summary["id"],
+            wait,
+            include_events=False,
+            include_diff=False,
+            include_commands=False,
+        )
+
+    def submit_review(
+        self,
+        chat,
+        *,
+        cwd,
+        target_type="uncommitted_changes",
+        branch=None,
+        sha=None,
+        commit_title=None,
+        instructions=None,
+        title=None,
+        model=None,
+        effort=None,
+        thread_id=None,
+        ephemeral=None,
+        timeout_sec=None,
+    ):
+        review_target, default_title = _validate_review_target(
+            target_type,
+            branch=branch,
+            sha=sha,
+            commit_title=commit_title,
+            instructions=instructions,
+        )
+        if ephemeral is None:
+            resolved_ephemeral = thread_id is None
+        elif type(ephemeral) is not bool:
+            raise ValueError("ephemeral must be a boolean")
+        else:
+            resolved_ephemeral = ephemeral
+        if resolved_ephemeral and thread_id is not None:
+            raise ValueError("ephemeral cannot be used when reviewing on an existing thread_id")
+        resolved_title = _text(title, "title", 200) if title is not None else default_title
+        return self._enqueue(
+            chat,
+            prompt=default_title,
+            cwd=cwd,
+            title=resolved_title,
+            model=model,
+            effort=effort,
+            sandbox="read-only",
+            timeout_sec=timeout_sec,
+            thread_id=thread_id,
+            ephemeral=resolved_ephemeral,
+            job_kind="review",
+            review_target=review_target,
+        )
+
+    async def submit_review_and_wait(
+        self,
+        chat,
+        *,
+        cwd,
+        target_type="uncommitted_changes",
+        branch=None,
+        sha=None,
+        commit_title=None,
+        instructions=None,
+        title=None,
+        model=None,
+        effort=None,
+        thread_id=None,
+        ephemeral=None,
+        timeout_sec=None,
+        wait_sec=0,
+    ) -> dict:
+        wait = _validate_wait_sec(wait_sec)
+        summary = self.submit_review(
+            chat,
+            cwd=cwd,
+            target_type=target_type,
+            branch=branch,
+            sha=sha,
+            commit_title=commit_title,
+            instructions=instructions,
+            title=title,
+            model=model,
+            effort=effort,
+            thread_id=thread_id,
+            ephemeral=ephemeral,
+            timeout_sec=timeout_sec,
         )
         if not wait:
             return summary
@@ -821,6 +1116,8 @@ class Manager:
 
     async def steer(self, chat, job_id, instruction):
         job = self.get_job(chat, job_id)
+        if job.job_kind == "review":
+            raise ValueError("Native review jobs do not support steering")
         instruction = _text(instruction, "instruction", 100_000, True)
         if job.status != "running" or job.turn is None or job.cancel_reason:
             raise ValueError("job is not running")

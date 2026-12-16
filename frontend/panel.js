@@ -584,9 +584,13 @@ function runInfo(section, job, showUsage, active = false) {
   }
   const info = node("dl", "run-info detail-section");
   const rows = [
+    ["任务类型", job.job_kind === "review" ? "原生代码审查" : null],
+    ["会话模式", job.ephemeral ? "临时会话（不持久化）" : null],
     ["模型", job.model ?? "跟随 Codex 配置"], ["推理强度", job.effort ?? "自动"],
     ["工作目录", job.cwd, true], ["沙箱", job.sandbox, true],
+    ["附带图片", job.image_count ? `${job.image_count} 张` : null],
     ["执行命令数", job.command_count ? String(job.command_count) : null],
+    ["分叉自 Thread", job.forked_from_thread_id, true],
     ["Thread ID", job.thread_id, true], ["Turn ID", job.turn_id, true],
     ["创建", dateAt(job.created_at)?.toLocaleString()], ["开始", dateAt(job.started_at)?.toLocaleString()],
     ["最近 Codex 事件", dateAt(job.last_native_event_at)?.toLocaleString()],

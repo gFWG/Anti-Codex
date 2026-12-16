@@ -19,12 +19,14 @@ async def smoke(root, data, work, discovery_only=False):
         await session.initialize()
         tools = {tool.name: tool for tool in (await session.list_tools()).tools}
         assert tools.keys() == {
-            "codex_monitor", "codex_run", "codex_result", "codex_cancel",
+            "codex_monitor", "codex_run", "codex_review", "codex_result", "codex_cancel",
             "codex_steer", "codex_list", "codex_settings", "codex_models",
             "codex_history", "codex_diff",
         }, tools.keys()
         assert all(tool.annotations and tool.annotations.open_world_hint is False for tool in tools.values())
         assert tools["codex_list"].annotations.read_only_hint is True
+        assert tools["codex_review"].annotations.read_only_hint is True
+        assert tools["codex_review"].annotations.destructive_hint is False
         assert "concurrency" not in tools["codex_list"].input_schema["properties"]
         assert tools["codex_run"].input_schema["properties"]["timeout_sec"]["default"] is None
         assert tools["codex_run"].input_schema["properties"]["wait_sec"]["maximum"] == 120
@@ -84,7 +86,7 @@ async def smoke(root, data, work, discovery_only=False):
         assert await call("codex_settings") == initial
         assert (await call("codex_models", {"refresh": False})) == {"models": []}
         if discovery_only:
-            print("PASS MCP handshake / ten tools / monitor resource / chat settings", flush=True)
+            print("PASS MCP handshake / eleven tools / monitor resource / chat settings", flush=True)
             return
         catalog = (await call("codex_models"))["models"]
         assert catalog

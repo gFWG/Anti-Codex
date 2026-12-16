@@ -205,3 +205,114 @@ async def test_history_falls_back_to_plugin_data_when_restored_cwd_is_missing(mo
     assert seen_cwds == [str(plugin_data)]
     assert page["turns"][0]["messages"][0]["text"] == "重启前未保存提示词原文"
     await m2.shutdown()
+
+
+async def test_v1_to_v2_migration_and_p3_metadata_persistence(tmp_path):
+    db_path = tmp_path / "state.db"
+    src_tid = "11111111-1111-4111-8111-111111111111"
+    eph_tid = "22222222-2222-4222-8222-222222222222"
+
+    # Build a legacy v1 SQLite database before opening with StateStore v2.
+    with sqlite3.connect(db_path) as raw:
+        raw.executescript(
+            """
+            CREATE TABLE chat_settings (
+                chat TEXT PRIMARY KEY,
+                model TEXT,
+                effort TEXT,
+                concurrency INTEGER NOT NULL,
+                default_timeout_sec INTEGER NOT NULL,
+                updated_at REAL NOT NULL
+            );
+            CREATE TABLE job_index (
+                id TEXT PRIMARY KEY,
+                chat TEXT NOT NULL,
+                title TEXT NOT NULL,
+                status TEXT NOT NULL,
+                model TEXT,
+                effort TEXT,
+                cwd TEXT NOT NULL,
+                sandbox TEXT NOT NULL,
+                timeout_sec REAL NOT NULL,
+                thread_id TEXT,
+                turn_id TEXT,
+                created_at REAL NOT NULL,
+                started_at REAL,
+                ended_at REAL,
+                last_event_at REAL,
+                activity TEXT,
+                error TEXT,
+                token_usage_json TEXT,
+                files_json TEXT,
+                has_shell_commands INTEGER NOT NULL DEFAULT 0,
+                command_count INTEGER NOT NULL DEFAULT 0,
+                updated_at REAL NOT NULL
+            );
+            PRAGMA user_version = 1;
+            """
+        )
+        raw.execute(
+            "INSERT INTO chat_settings VALUES (?, ?, ?, ?, ?, ?)",
+            ("chat-v1", "gpt-6", "high", 3, 600, 100.0),
+        )
+        raw.execute(
+            """
+            INSERT INTO job_index VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "legacy-1", "chat-v1", "Legacy Job", "completed", "gpt-6", "high",
+                str(tmp_path), "read-only", 600.0, src_tid, "turn-1",
+                100.0, 101.0, 105.0, 105.0, "已完成", None, None, "[]", 0, 0, 105.0,
+            ),
+        )
+
+    store = StateStore(db_path)
+    with sqlite3.connect(db_path) as raw:
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == 2
+        cols = {r[1] for r in raw.execute("PRAGMA table_info(job_index)").fetchall()}
+        assert {"ephemeral", "forked_from_thread_id", "job_kind"}.issubset(cols)
+
+    async def runner(job):
+        job.status = "completed"
+        job.thread_id = eph_tid
+        job.turn_id = "turn-new"
+
+    mgr = Manager(runner, store=store)
+    assert mgr.settings("chat-v1")["concurrency"] == 3
+    legacy_job = mgr.get_job("chat-v1", "legacy-1")
+    assert (legacy_job.ephemeral, legacy_job.forked_from_thread_id, legacy_job.job_kind) == (False, None, "turn")
+
+    forked = mgr.submit("chat-v1", prompt="fork", cwd=str(tmp_path), fork_thread_id=src_tid, ephemeral=True)
+    await mgr.result("chat-v1", forked["id"], 1)
+    rev = mgr.submit_review("chat-v1", cwd=str(tmp_path), target_type="uncommitted_changes")
+    await mgr.result("chat-v1", rev["id"], 1)
+    await mgr.shutdown()
+
+    # Simulate an interrupted ephemeral job and verify dedicated restart error message.
+    with sqlite3.connect(db_path) as raw:
+        raw.execute(
+            """
+            INSERT INTO job_index (
+                id, chat, title, status, model, effort, cwd, sandbox, timeout_sec,
+                thread_id, turn_id, created_at, started_at, ended_at, last_event_at,
+                activity, error, token_usage_json, files_json, has_shell_commands,
+                command_count, ephemeral, forked_from_thread_id, job_kind, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "eph-crash", "chat-v1", "Crashed Review", "running", None, None,
+                str(tmp_path), "read-only", 600.0, eph_tid, "turn-x",
+                200.0, 201.0, None, 202.0, "开始代码审查", None, None, "[]", 0, 0,
+                1, src_tid, "review", 202.0,
+            ),
+        )
+
+    store2 = StateStore(db_path)
+    mgr2 = Manager(runner, store=store2)
+    by_id = {j["id"]: j for j in mgr2.list("chat-v1")["jobs"]}
+    assert by_id[forked["id"]]["ephemeral"] is True
+    assert by_id[forked["id"]]["forked_from_thread_id"] == src_tid
+    assert by_id[rev["id"]]["job_kind"] == "review"
+    assert by_id["eph-crash"]["status"] == "interrupted"
+    assert "临时会话" in mgr2.get_job("chat-v1", "eph-crash").error
+    await mgr2.shutdown()

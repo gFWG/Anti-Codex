@@ -21,7 +21,7 @@ from .jobs import (
 if TYPE_CHECKING:
     from .jobs import Job
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS chat_settings (
@@ -55,12 +55,28 @@ CREATE TABLE IF NOT EXISTS job_index (
     files_json TEXT,
     has_shell_commands INTEGER NOT NULL DEFAULT 0,
     command_count INTEGER NOT NULL DEFAULT 0,
+    ephemeral INTEGER NOT NULL DEFAULT 0,
+    forked_from_thread_id TEXT,
+    job_kind TEXT NOT NULL DEFAULT 'turn',
     updated_at REAL NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_job_index_chat_created ON job_index (chat, created_at);
 CREATE INDEX IF NOT EXISTS idx_job_index_updated ON job_index (updated_at);
 """
+
+_JOB_INDEX_MIGRATIONS = (
+    ("ephemeral", "INTEGER NOT NULL DEFAULT 0"),
+    ("forked_from_thread_id", "TEXT"),
+    ("job_kind", "TEXT NOT NULL DEFAULT 'turn'"),
+)
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    existing = {row["name"] for row in conn.execute("PRAGMA table_info(job_index)").fetchall()}
+    for column, definition in _JOB_INDEX_MIGRATIONS:
+        if column not in existing:
+            conn.execute(f"ALTER TABLE job_index ADD COLUMN {column} {definition}")
 
 
 @dataclass(frozen=True)
@@ -86,6 +102,9 @@ class PersistedJob:
     files: list[dict[str, str]]
     has_shell_commands: bool
     command_count: int
+    ephemeral: bool = False
+    forked_from_thread_id: str | None = None
+    job_kind: str = "turn"
 
 
 @dataclass
@@ -179,6 +198,7 @@ class StateStore:
             conn.execute("PRAGMA busy_timeout=5000")
             with conn:
                 conn.executescript(_SCHEMA_SQL)
+                _migrate(conn)
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         except Exception:
             conn.close()
@@ -208,7 +228,7 @@ class StateStore:
                 "SELECT id, chat, title, status, model, effort, cwd, sandbox, timeout_sec, "
                 "thread_id, turn_id, created_at, started_at, ended_at, last_event_at, "
                 "activity, error, token_usage_json, files_json, has_shell_commands, "
-                "command_count, updated_at FROM job_index"
+                "command_count, ephemeral, forked_from_thread_id, job_kind, updated_at FROM job_index"
             ).fetchall()
         except sqlite3.Error as exc:
             _warn(f"Failed to load state from {self.path}: {exc}")
@@ -266,6 +286,13 @@ class StateStore:
                 files = _parse_files(row["files_json"])
                 has_shell_commands = bool(row["has_shell_commands"])
                 command_count = max(0, int(row["command_count"] or 0))
+                ephemeral = bool(row["ephemeral"])
+                forked_from_thread_id = (
+                    row["forked_from_thread_id"]
+                    if isinstance(row["forked_from_thread_id"], str) and row["forked_from_thread_id"]
+                    else None
+                )
+                job_kind = row["job_kind"] if row["job_kind"] in ("turn", "review") else "turn"
 
                 if status not in TERMINAL_MESSAGES:
                     status = "interrupted"
@@ -273,11 +300,12 @@ class StateStore:
                     activity = "Worker 重启中断"
                     token_usage = None
                     if not error:
-                        error = (
-                            "Worker 重启导致任务中断。继续前请先检查工作区与原会话（thread_id）。"
-                            if thread_id
-                            else "Worker 重启导致排队任务中断（尚未提交到 Codex）。"
-                        )
+                        if ephemeral:
+                            error = "Worker 重启导致临时会话任务中断（无持久化记录可恢复）。请检查工作区后重新提交。"
+                        elif thread_id:
+                            error = "Worker 重启导致任务中断。继续前请先检查工作区与原会话（thread_id）。"
+                        else:
+                            error = "Worker 重启导致排队任务中断（尚未提交到 Codex）。"
 
                 record = PersistedJob(
                     id=job_id,
@@ -301,6 +329,9 @@ class StateStore:
                     files=files,
                     has_shell_commands=has_shell_commands,
                     command_count=command_count,
+                    ephemeral=ephemeral,
+                    forked_from_thread_id=forked_from_thread_id,
+                    job_kind=job_kind,
                 )
                 raw_jobs_by_chat.setdefault(chat, []).append((record, updated_at))
                 chat_updated_at[chat] = max(chat_updated_at.get(chat, 0.0), updated_at, created_at)
@@ -387,9 +418,9 @@ class StateStore:
                         id, chat, title, status, model, effort, cwd, sandbox, timeout_sec,
                         thread_id, turn_id, created_at, started_at, ended_at, last_event_at,
                         activity, error, token_usage_json, files_json, has_shell_commands,
-                        command_count, updated_at
+                        command_count, ephemeral, forked_from_thread_id, job_kind, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         chat = excluded.chat,
                         title = excluded.title,
@@ -411,6 +442,9 @@ class StateStore:
                         files_json = excluded.files_json,
                         has_shell_commands = excluded.has_shell_commands,
                         command_count = excluded.command_count,
+                        ephemeral = excluded.ephemeral,
+                        forked_from_thread_id = excluded.forked_from_thread_id,
+                        job_kind = excluded.job_kind,
                         updated_at = excluded.updated_at
                     """,
                     (
@@ -435,6 +469,9 @@ class StateStore:
                         files_json,
                         1 if job.has_shell_commands else 0,
                         command_count,
+                        1 if getattr(job, "ephemeral", False) else 0,
+                        getattr(job, "forked_from_thread_id", None),
+                        getattr(job, "job_kind", "turn"),
                         now,
                     ),
                 )

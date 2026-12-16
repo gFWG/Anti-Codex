@@ -1,12 +1,14 @@
 """Run a job through the official async Codex SDK."""
 import asyncio
 import contextlib
+from contextvars import copy_context
 from dataclasses import dataclass
 import time
 
-from openai_codex import ApprovalMode, AsyncCodex, Sandbox
-from openai_codex.async_client import AsyncCodexClient
+from openai_codex import ApprovalMode, AsyncCodex, AsyncTurnHandle, LocalImageInput, Sandbox, TextInput
+from openai_codex.async_client import AsyncCodexClient, _TURN_START_EXECUTOR
 from openai_codex.errors import JsonRpcError, MethodNotFoundError, TransportClosedError
+from openai_codex.generated.v2_all import ReviewStartResponse
 from openai_codex.models import (
     ThreadTokenUsageUpdatedNotification,
     TurnDiffUpdatedNotification,
@@ -97,7 +99,7 @@ def _observe_thread_metadata(codex):
         yield meta
         return
     originals = {}
-    for name in ("thread_start", "thread_resume"):
+    for name in ("thread_start", "thread_resume", "thread_fork"):
         fn = getattr(low, name, None)
         if fn is None:
             continue
@@ -191,6 +193,14 @@ def _record_completed_item(job, item, final_seen, *, from_history=False):
             if summary_120:
                 label += f"：{summary_120}"
             job.note(label)
+    elif kind == "exitedReviewMode":
+        review_text = getattr(item, "review", "")
+        if review_text and not final_seen:
+            job.output = _bounded(review_text)
+            final_seen = True
+        if not from_history:
+            job.note("代码审查完成")
+        return final_seen
     elif kind in ("mcpToolCall", "dynamicToolCall", "collabAgentToolCall", "webSearch"):
         status = _value(getattr(item, "status", None))
         job.note("工具调用失败" if status in ("failed", "declined") else "工具调用结束")
@@ -208,7 +218,7 @@ def _saved_turn(job, snapshot):
         # died before a completion record was written.
         if status in ("failed", "interrupted") or (status == "completed" and turn.completed_at is not None):
             for item in turn.items:
-                if _unwrap(item).type in ("agentMessage", "fileChange", "commandExecution"):
+                if _unwrap(item).type in ("agentMessage", "fileChange", "commandExecution", "exitedReviewMode"):
                     _record_completed_item(job, item, False, from_history=True)
             return turn
     return None
@@ -216,6 +226,12 @@ def _saved_turn(job, snapshot):
 
 @contextlib.asynccontextmanager
 async def _open_thread(job, options):
+    thread_options = dict(options)
+    if getattr(job, "job_kind", "turn") == "review" and job.effort:
+        thread_options["config"] = {"model_reasoning_effort": job.effort}
+    ephemeral = bool(getattr(job, "ephemeral", False))
+    fork_thread_id = getattr(job, "fork_thread_id", None)
+
     async with contextlib.AsyncExitStack() as stack:
         for attempt, delay in enumerate((0, *RETRY_DELAYS)):
             if attempt:
@@ -229,10 +245,15 @@ async def _open_thread(job, options):
                     with _observe_thread_metadata(codex) as meta:
                         if job.thread_id:
                             with observe_resume_usage(codex, job.thread_id) as replay:
-                                thread = await codex.thread_resume(job.thread_id, **options)
+                                thread = await codex.thread_resume(job.thread_id, **thread_options)
+                        elif fork_thread_id:
+                            fork_opts = {**thread_options, "ephemeral": True} if ephemeral else thread_options
+                            with observe_resume_usage(codex, None) as replay:
+                                thread = await codex.thread_fork(fork_thread_id, **fork_opts)
                         else:
                             replay = None
-                            thread = await codex.thread_start(**options)
+                            start_opts = {**thread_options, "ephemeral": True} if ephemeral else thread_options
+                            thread = await codex.thread_start(**start_opts)
                 break
             except CONNECTION_ERRORS as exc:
                 await stack.aclose()
@@ -248,7 +269,42 @@ async def _open_thread(job, options):
         job.health = "normal"
         if hasattr(job, "persist"):
             job.persist()
-        yield thread, replay
+        yield codex, thread, replay
+
+
+async def _start_review_turn(codex, thread_id: str, review_target: dict) -> AsyncTurnHandle:
+    await codex._ensure_initialized()
+    sync = codex._client._sync
+
+    def start_sync():
+        with sync._thread_start_lock(thread_id):
+            with sync._router.pending_turn(thread_id) as cursors:
+                started = sync.request(
+                    "review/start",
+                    {"threadId": thread_id, "target": review_target, "delivery": "inline"},
+                    response_model=ReviewStartResponse,
+                )
+                resolved_thread_id = started.review_thread_id or thread_id
+                subscription = sync._router.prepare_turn(
+                    started.turn.id, resolved_thread_id, cursors, for_handle=True
+                )
+                return started, resolved_thread_id, subscription
+
+    operation = _TURN_START_EXECUTOR.submit(copy_context().run, start_sync)
+    try:
+        started, resolved_thread_id, subscription = await asyncio.wrap_future(operation)
+    except asyncio.CancelledError:
+        def discard_cancelled_result(completed):
+            try:
+                _, _, sub = completed.result()
+            except BaseException:
+                return
+            if sub is not None:
+                sub.close()
+
+        operation.add_done_callback(discard_cancelled_result)
+        raise
+    return AsyncTurnHandle(codex, resolved_thread_id, started.turn.id, _subscription=subscription)
 
 
 async def _read_saved_result(job):
@@ -303,6 +359,9 @@ async def _receive_turn(job, thread, turn, usage):
                                 actions=_extract_command_actions(started),
                             )
                         job.note(f"正在执行命令：{cmd_120}" if cmd_120 else STARTED_LABELS["commandExecution"])
+                    elif kind == "enteredReviewMode":
+                        desc = _single_line_command(getattr(started, "review", None), COMMAND_EVENT_LIMIT)
+                        job.note(f"开始代码审查：{desc}" if desc else "开始代码审查")
                     elif kind in STARTED_LABELS:
                         job.note(STARTED_LABELS[kind])
                 elif event.method == "item/completed":
@@ -398,13 +457,31 @@ async def _interrupt(turn):
 
 async def _execute(job, options):
     probe_timed_out = False
-    job.note("正在恢复会话" if job.thread_id else "正在创建会话")
-    async with _open_thread(job, options) as (thread, replay):
+    if job.thread_id:
+        job.note("正在恢复会话")
+    elif getattr(job, "fork_thread_id", None):
+        job.note("正在分叉会话")
+    else:
+        job.note("正在创建会话")
+    async with _open_thread(job, options) as (codex, thread, replay):
         # The request may already have been accepted even if its reply is lost.
         # All retries in _open_thread end before this single submission.
         try:
             async with asyncio.timeout(RPC_TIMEOUT):
-                turn = await thread.turn(job.prompt, effort=job.effort or None, **options)
+                if getattr(job, "job_kind", "turn") == "review":
+                    turn = await _start_review_turn(codex, thread.id, job.review_target)
+                else:
+                    images = getattr(job, "images", ()) or ()
+                    turn_input = (
+                        [TextInput(job.prompt), *(LocalImageInput(path) for path in images)]
+                        if images
+                        else job.prompt
+                    )
+                    turn_options = dict(options, effort=job.effort or None)
+                    output_schema = getattr(job, "output_schema", None)
+                    if output_schema is not None:
+                        turn_options["output_schema"] = output_schema
+                    turn = await thread.turn(turn_input, **turn_options)
         except JsonRpcError:
             raise
         except Exception as exc:
@@ -417,6 +494,12 @@ async def _execute(job, options):
             job.persist()
         if replay is None:
             baseline = ZERO_USAGE
+        elif getattr(job, "forked_from_thread_id", None):
+            baseline = (
+                replay.counts
+                if replay.thread_id == thread.id and replay.turn_id and replay.turn_id != turn.id
+                else None
+            )
         else:
             baseline = replay.counts if replay.turn_id and replay.turn_id != turn.id else None
         try:
@@ -442,6 +525,8 @@ async def _execute(job, options):
             job.turn = None
     if result is None:
         job.token_usage = None
+        if getattr(job, "ephemeral", False):
+            raise RuntimeError("临时会话连接中断，无持久化记录可核对。请检查工作区后重新提交。")
         result = await _read_saved_result(job)
     if probe_timed_out and _value(result.status) == "interrupted":
         raise RuntimeError("Codex 未响应状态查询，Worker 已中断原任务。")

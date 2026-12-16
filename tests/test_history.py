@@ -214,3 +214,36 @@ async def test_byte_budget_continues_with_earlier_messages_in_same_turn(monkeypa
         page = await history.read_history("chat", task, page["next_cursor"])
     assert messages == [str(index) for index in range(10)]
     assert reader.reads == [("page", None)]
+
+
+async def test_ephemeral_history_short_circuits_without_opening_client(monkeypatch):
+    reader = Reader({})
+    install_reader(monkeypatch, reader)
+    eph_job = job(ephemeral=True, initial_prompt="ephemeral question", output="ephemeral answer")
+    result = await history.read_history("chat", eph_job)
+    assert result["notice"] == history._EPHEMERAL_NOTICE
+    assert result["next_cursor"] is None
+    assert [m["text"] for m in result["turns"][0]["messages"]] == ["ephemeral question", "ephemeral answer"]
+    assert not reader.reads
+
+
+async def test_multimodal_and_review_items_render_in_history(monkeypatch):
+    review_turn = turn(
+        "current",
+        {"id": "u1", "type": "userMessage", "content": [
+            {"type": "text", "text": "inspect ui"},
+            {"type": "localImage", "path": "/tmp/screen.png"},
+            {"type": "image", "url": "data:image/png;base64,AA=="},
+        ]},
+        {"id": "r1", "type": "enteredReviewMode", "review": "current changes"},
+        {"id": "r2", "type": "exitedReviewMode", "review": "No bugs found."},
+    )
+    reader = Reader({None: ([review_turn], None)})
+    install_reader(monkeypatch, reader)
+    result = await history.read_history("chat", job(output=""))
+    msgs = result["turns"][0]["messages"]
+    assert [(m["role"], m["text"]) for m in msgs] == [
+        ("user", "inspect ui\n[图片: screen.png]\n[图片]"),
+        ("user", "[代码审查] current changes"),
+        ("assistant", "No bugs found."),
+    ]

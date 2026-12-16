@@ -27,13 +27,14 @@ agy plugin list
 
 模型和推理强度的默认值用于新会话任务。调用方可以显式指定参数。恢复已有 Thread 时，省略模型和推理强度会沿用原生会话设置。并发可设为 1–8，调低时正在运行的任务可以继续。聊天设置保存在插件数据目录中，Worker 重启后仍保留。
 
-「历史」显示所选任务对应的 Codex 会话中截至该任务的可读轮次，可向前翻页，长消息默认折叠；下方显示文件变更行数统计与可折叠的代码变更预览（按需读取）。「运行信息」在任务运行中实时展示当前已上报的 Token 用量，完成后保留本次调用的输入、输出和合计 Token，并展示执行命令数及自动回填的实际模型与推理强度。
+「历史」显示所选任务对应的 Codex 会话中截至该任务的可读轮次，可向前翻页，长消息默认折叠（临时会话仅展示本次内存记录）；下方显示文件变更行数统计与可折叠的代码变更预览（按需读取）。「运行信息」在任务运行中实时展示当前已上报的 Token 用量，完成后保留本次调用的输入、输出和合计 Token，并按需展示任务类型、临时会话标记、分叉来源 Thread、附带图片数、执行命令数及自动回填的实际模型与推理强度。
 
 ## 工具和任务行为
 
 | 工具 | 用法 |
 | --- | --- |
-| `codex_run` | 传入指令及已存在的绝对工作目录，默认立即返回 Job ID。可指定标题、模型、任意模型支持的推理强度（如 `persistent`）、权限和超时；传入 `wait_sec`（0–120 秒）可同步等待短任务完成，超时未完则返回运行中详情且不会取消后台任务。传入原生 `thread_id` 可继续上一次会话。 |
+| `codex_run` | 传入指令及已存在的绝对工作目录，默认立即返回 Job ID。可指定标题、模型、任意模型支持的推理强度（如 `persistent`）、权限、超时、`output_schema`（JSON Schema 约束最终输出）和 `images`（最多 8 张本机图片绝对路径）；传入 `wait_sec`（0–120 秒）可同步等待短任务完成，超时未完则返回运行中详情且不会取消后台任务。传入原生 `thread_id` 可继续上一次会话，传入 `fork_thread_id` 可从已有会话分叉出独立线程并行探索；设置 `ephemeral: true` 可创建不落盘的临时会话（不可续接/分叉）。 |
+| `codex_review` | 专职只读原生代码审查（`review/start`），支持 `uncommitted_changes`、`base_branch`、`commit` 和 `custom` 四种审查目标，同样支持 `wait_sec`、`thread_id` 与队列并发。未指定 `thread_id` 时默认使用 `ephemeral: true`（不留档，传 `ephemeral: false` 可保留会话供后续续聊或分叉）；不支持 `codex_steer`。 |
 | `codex_list` | 只读查看本聊天的任务摘要（含实时 `token_usage` 与活跃任务 `last_activity_age_sec`），返回当前 `concurrency` 与 `jobs`。 |
 | `codex_result` | 传入单个 `job_id` 或多个 `job_ids`（二选一），等待并读取输出、错误、文件变更（含增删行数）、`has_diff`、`has_shell_commands`、`command_count`、`last_activity_age_sec` 及 Token 用量。`wait_sec` 支持最多 120 秒；传入 `job_ids` 时任一任务完成即刻返回 `ready` 与 `pending`。`include_events`、`include_diff`、`include_commands`（后两项仅限单任务）可按需附上近期活动、原生 Diff 摘要与命令执行记录。 |
 | `codex_history` | 供侧栏分页读取当前 Job 对应的会话历史。 |
@@ -58,8 +59,8 @@ agy plugin list
 
 在同一 Worker 进程里，同一 Git 工作树中的写任务串行执行。非 Git 目录按解析后的实际路径判断，父子目录的写任务也会串行。同一 Codex Thread 的多个 Turn 依次执行。独立的工作区和只读任务可并行。
 
-Job 轻量索引（任务状态、`thread_id`、`turn_id`、文件变更列表、命令计数及终态 Token 用量）与聊天设置实时保存在插件数据目录的 `state.db` 中，每个聊天最多 32 条，整个进程最多 128 条；提示词原文、完整输出、Diff、活动事件与命令明细仅保留在内存中。达到上限时优先淘汰最早结束的任务。每个任务最多保留最近 100 条活动和 100 条不同的文件变更，过长的最终答复保留首尾。文件摘要来自 Codex 的原生文件变更事件，通过 shell 写入的文件可能不出现在摘要中。Worker 进程重启后，未完成的任务会自动标记为 `interrupted` 并保留 `thread_id`（绝不自动重跑），先检查工作区与「历史」页，再凭 Thread ID 主动续接。
+Job 轻量索引（任务状态、`job_kind`、`ephemeral`、`forked_from_thread_id`、`thread_id`、`turn_id`、文件变更列表、命令计数及终态 Token 用量）与聊天设置实时保存在插件数据目录的 `state.db` 中，每个聊天最多 32 条，整个进程最多 128 条；提示词原文、完整输出、Diff、活动事件与命令明细仅保留在内存中。达到上限时优先淘汰最早结束的任务。每个任务最多保留最近 100 条活动和 100 条不同的文件变更，过长的最终答复保留首尾。文件摘要来自 Codex 的原生文件变更事件，通过 shell 写入的文件可能不出现在摘要中。Worker 进程重启后，未完成的任务会自动标记为 `interrupted` 并保留 `thread_id`（绝不自动重跑），先检查工作区与「历史」页，再凭 Thread ID 主动续接（临时会话任务重启后不可恢复）。
 
 ## 运行时
 
-宿主通过 `uv` 运行插件内的启动脚本，使用官方 Python MCP SDK 2.3.0、Codex Python SDK 0.175.0 和 Codex App Server。启动器依次检测 PATH 中的 CLI 和 Windows 上 Codex Desktop 自带的 CLI。通过版本检查、SDK 握手和临时只读建会话的候选会被复用。都不兼容时，首次执行任务或刷新模型目录会通过 uv 安装与 SDK 同版本的原生运行时。依赖环境保存在 Antigravity 的插件数据目录中。Windows Worker 仅为自身的 Codex 进程设置 `features.prefer_mxc=true`。
+宿主通过 `uv` 运行插件内的启动脚本，使用官方 Python MCP SDK 2.3.0、Codex Python SDK 0.175.0 和 Codex App Server。启动器依次检测 PATH 中的 CLI 和 Windows 上 Codex Desktop 自带的 CLI。通过版本检查、SDK 握手和临时只读建会话的候选会被复用，并优先探测开启 `--session-source exec`（不兼容旧版时自动回退默认启动），使常规 Worker 会话从 Codex 桌面端历史列表隐身且保留完整恢复、分叉与历史能力。都不兼容时，首次执行任务或刷新模型目录会通过 uv 安装与 SDK 同版本的原生运行时。依赖环境保存在 Antigravity 的插件数据目录中。Windows Worker 仅为自身的 Codex 进程设置 `features.prefer_mxc=true`。

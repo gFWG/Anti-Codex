@@ -12,11 +12,68 @@ from openai_codex.async_client import AsyncCodexClient
 from openai_codex.errors import TransportClosedError
 
 
+def _env_with_path_dir(path_dir: Path) -> dict[str, str]:
+    env = os.environ.copy()
+    if os.name == "nt":
+        matching_keys = [key for key in env if key.upper() == "PATH"]
+        path_key = "Path" if "Path" in matching_keys else (matching_keys[-1] if matching_keys else "PATH")
+        for key in matching_keys:
+            if key != path_key:
+                env.pop(key)
+    else:
+        path_key = "PATH"
+    value = str(path_dir)
+    existing = [entry for entry in env.get(path_key, "").split(os.pathsep) if entry and entry != value]
+    env[path_key] = os.pathsep.join([value, *existing])
+    return env
+
+
 def config(cwd):
+    cli = os.environ.get("CODEX_WORKER_CLI") or None
+    overrides = ("features.prefer_mxc=true",) if os.name == "nt" else ()
+    session_source = os.environ.get("CODEX_WORKER_SESSION_SOURCE", "").strip()
+
+    if not session_source:
+        return CodexConfig(
+            cwd=str(cwd),
+            codex_bin=cli,
+            config_overrides=overrides,
+        )
+
+    if cli is not None:
+        codex_bin = cli
+        extra_env = None
+    else:
+        try:
+            from codex_cli_bin import bundled_codex_path
+        except ImportError:
+            return CodexConfig(
+                cwd=str(cwd),
+                codex_bin=None,
+                config_overrides=overrides,
+            )
+        codex_bin = str(bundled_codex_path())
+        try:
+            from codex_cli_bin import bundled_path_dir
+        except ImportError:
+            path_dir = None
+        else:
+            path_dir = bundled_path_dir()
+        extra_env = _env_with_path_dir(path_dir) if path_dir is not None else None
+
+    launch_args = (
+        codex_bin,
+        *(arg for kv in overrides for arg in ("--config", kv)),
+        "app-server",
+        "--listen",
+        "stdio://",
+        "--session-source",
+        session_source,
+    )
     return CodexConfig(
         cwd=str(cwd),
-        codex_bin=os.environ.get("CODEX_WORKER_CLI") or None,
-        config_overrides=("features.prefer_mxc=true",) if os.name == "nt" else (),
+        launch_args_override=launch_args,
+        env=extra_env,
     )
 
 

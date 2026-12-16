@@ -102,8 +102,8 @@ async def test_settings_patch_semantics_and_null_validation(isolated_manager):
 async def test_tool_annotations_and_app_visibility():
     tools = {tool.name: tool for tool in await server.mcp.list_tools()}
     assert set(tools) == {
-        "codex_monitor", "codex_history", "codex_diff", "codex_run", "codex_list",
-        "codex_settings", "codex_models", "codex_result", "codex_cancel", "codex_steer",
+        "codex_monitor", "codex_history", "codex_diff", "codex_run", "codex_review",
+        "codex_list", "codex_settings", "codex_models", "codex_result", "codex_cancel", "codex_steer",
     }
     expected = {
         "codex_monitor": (True, False, True, False),
@@ -112,6 +112,7 @@ async def test_tool_annotations_and_app_visibility():
         "codex_models": (True, False, True, False),
         "codex_result": (True, False, True, False),
         "codex_list": (True, False, True, False),
+        "codex_review": (True, False, False, False),
         "codex_settings": (False, False, True, False),
         "codex_cancel": (False, False, True, False),
         "codex_steer": (False, False, False, False),
@@ -233,6 +234,7 @@ async def test_tools_handle_missing_or_blank_conversation_id_without_masked_erro
         _assert_missing_conversation(await session.call_tool("codex_history", {"job_id": "missing"}))
         _assert_missing_conversation(await session.call_tool("codex_diff", {"job_id": "missing"}))
         _assert_missing_conversation(await session.call_tool("codex_run", {"prompt": "hello", "cwd": str(tmp_path)}))
+        _assert_missing_conversation(await session.call_tool("codex_review", {"cwd": str(tmp_path)}))
 
         chat_meta = {"antigravity.google/conversation_id": "chat-1"}
         bound_monitor = await session.call_tool("codex_monitor", {}, meta=chat_meta)
@@ -331,3 +333,47 @@ async def test_stdio_persistence_across_server_restart(tmp_path):
         assert job["status"] == "interrupted"
         assert job["restored"] is True
         assert job["thread_id"] == thread_uuid
+
+
+async def test_codex_run_p3_params_and_codex_review_tool(isolated_manager, tmp_path):
+    mgr, _ = isolated_manager
+    ctx = make_ctx("chat-p3")
+    tools = {tool.name: tool for tool in await server.mcp.list_tools()}
+    run_props = tools["codex_run"].input_schema["properties"]
+    for key in ("fork_thread_id", "ephemeral", "output_schema", "images"):
+        assert key in run_props
+    review_props = tools["codex_review"].input_schema["properties"]
+    for key in ("target_type", "branch", "sha", "commit_title", "instructions", "ephemeral", "wait_sec"):
+        assert key in review_props
+
+    img = tmp_path / "shot.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n")
+    src_tid = "11111111-1111-4111-8111-111111111111"
+    schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "additionalProperties": False}
+    forked = await server.codex_run(
+        ctx,
+        prompt="check",
+        cwd=str(tmp_path),
+        fork_thread_id=src_tid,
+        ephemeral=True,
+        output_schema=schema,
+        images=[str(img)],
+        wait_sec=2,
+    )
+    assert forked["status"] == "completed"
+    assert forked["ephemeral"] is True
+    assert forked["forked_from_thread_id"] == src_tid
+    assert forked["image_count"] == 1
+    assert forked["job_kind"] == "turn"
+
+    reviewed = await server.codex_review(
+        ctx,
+        cwd=str(tmp_path),
+        target_type="base_branch",
+        branch="main",
+        wait_sec=2,
+    )
+    assert reviewed["status"] == "completed"
+    assert reviewed["job_kind"] == "review"
+    assert reviewed["ephemeral"] is True
+    assert reviewed["sandbox"] == "read-only"

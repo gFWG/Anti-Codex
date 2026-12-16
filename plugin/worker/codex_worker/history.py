@@ -32,6 +32,7 @@ _EXPIRED = "历史游标已失效，请重新加载历史。"
 _SEEKING = "正在定位此任务在会话中的轮次。"
 _UNAVAILABLE = "Codex 暂无此任务的可读历史。"
 _READ_FAILED = "读取 Codex 历史失败，请重试。"
+_EPHEMERAL_NOTICE = "临时会话（ephemeral）不写入 Codex 历史，仅展示本次内存记录。"
 
 
 class HistoryCursorExpired(ValueError):
@@ -118,14 +119,28 @@ def _native_messages(turn: Turn) -> list[_Message]:
     for wrapped in turn.items:
         item = wrapped.root
         if item.type == "userMessage":
-            content = [part.root for part in item.content]
-            body = "\n".join(part.text for part in content if part.type == "text")
+            parts = []
+            for raw in item.content:
+                part = raw.root
+                if part.type == "text" and part.text:
+                    parts.append(part.text)
+                elif part.type == "localImage" and part.path:
+                    parts.append(f"[图片: {Path(part.path).name or part.path}]")
+                elif part.type == "image":
+                    parts.append("[图片]")
+            body = "\n".join(parts)
             if body:
                 messages[item.id] = _Message(item.id, "user", body)
         elif item.type == "agentMessage" and item.text:
             phase = getattr(item.phase, "value", item.phase)
             if phase in (None, "final_answer"):
                 messages[item.id] = _Message(item.id, "assistant", item.text)
+        elif item.type == "enteredReviewMode":
+            review = getattr(item, "review", "")
+            label = f"[代码审查] {review}" if review else "[代码审查]"
+            messages[item.id] = _Message(item.id, "user", label)
+        elif item.type == "exitedReviewMode" and getattr(item, "review", ""):
+            messages[item.id] = _Message(item.id, "assistant", item.review)
     return list(messages.values())
 
 
@@ -259,6 +274,8 @@ async def read_history(owner_chat: str, job: Job, cursor: str | None = None) -> 
         return _pack(scope, position)
     if not job.thread_id or not job.turn_id:
         return _pack(scope, _Buffer((_display_turn(None, job),), None))
+    if getattr(job, "ephemeral", False):
+        return _pack(scope, _Buffer((_display_turn(None, job),), None), _EPHEMERAL_NOTICE)
 
     try:
         async with asyncio.timeout(_READ_TIMEOUT), _readers:

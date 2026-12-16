@@ -563,3 +563,95 @@ async def test_result_many_first_completed_budget_and_cancellation(tmp_path):
         assert by_id[j5["id"]]["output_truncated"] is True
     finally:
         await m.shutdown()
+
+
+async def test_p3_fork_ephemeral_validation_and_review_conflicts(tmp_path):
+    from types import SimpleNamespace
+
+    gates = {}
+    src_tid = "11111111-1111-4111-8111-111111111111"
+    eph_tid = "22222222-2222-4222-8222-222222222222"
+
+    async def runner(job):
+        job.status = "running"
+        job.turn = SimpleNamespace(steer=None)
+        if job.prompt == "ephemeral-src":
+            job.thread_id = eph_tid
+        if job.prompt.startswith("wait"):
+            gates[job.id] = asyncio.Event()
+            await gates[job.id].wait()
+
+    m = Manager(runner)
+    m.configure("a", concurrency=4)
+    try:
+        # 1. Two read-only forks from the same fork_thread_id run in parallel.
+        f1 = m.submit("a", prompt="wait-f1", cwd=str(tmp_path), fork_thread_id=src_tid)
+        f2 = m.submit("a", prompt="wait-f2", cwd=str(tmp_path), fork_thread_id=src_tid, ephemeral=True)
+        await asyncio.sleep(0)
+        assert m.get_job("a", f1["id"]).status == "running"
+        assert m.get_job("a", f2["id"]).status == "running"
+        gates[f1["id"]].set()
+        gates[f2["id"]].set()
+        await asyncio.gather(m.result("a", f1["id"], 1), m.result("a", f2["id"], 1))
+
+        # 2. Fork conflicts with an active job running on the source thread_id.
+        src_job = m.submit("a", prompt="wait-src", cwd=str(tmp_path), thread_id=src_tid)
+        await asyncio.sleep(0)
+        blocked_fork = m.submit("a", prompt="wait-fork", cwd=str(tmp_path), fork_thread_id=src_tid)
+        await asyncio.sleep(0)
+        assert m.get_job("a", src_job["id"]).status == "running"
+        assert m.get_job("a", blocked_fork["id"]).status == "queued"
+        gates[src_job["id"]].set()
+        await m.result("a", src_job["id"], 1)
+        await asyncio.sleep(0)
+        assert m.get_job("a", blocked_fork["id"]).status == "running"
+        gates[blocked_fork["id"]].set()
+        await m.result("a", blocked_fork["id"], 1)
+
+        # 3. Ephemeral threads cannot be resumed or forked; cross-chat isolation applies to fork_thread_id.
+        eph_job = m.submit("a", prompt="ephemeral-src", cwd=str(tmp_path), ephemeral=True)
+        await m.result("a", eph_job["id"], 1)
+        with pytest.raises(ValueError, match="ephemeral"):
+            m.submit("a", prompt="resume-eph", cwd=str(tmp_path), thread_id=eph_tid)
+        with pytest.raises(ValueError, match="ephemeral"):
+            m.submit("a", prompt="fork-eph", cwd=str(tmp_path), fork_thread_id=eph_tid)
+        with pytest.raises(ValueError, match="another chat"):
+            m.submit("b", prompt="hijack-fork", cwd=str(tmp_path), fork_thread_id=src_tid)
+
+        # 4. Mutual exclusions and validation for images / output_schema / review targets.
+        with pytest.raises(ValueError, match="both thread_id and fork_thread_id"):
+            m.submit("a", prompt="bad", cwd=str(tmp_path), thread_id=src_tid, fork_thread_id=src_tid)
+        with pytest.raises(ValueError, match="ephemeral"):
+            m.submit("a", prompt="bad", cwd=str(tmp_path), thread_id=src_tid, ephemeral=True)
+
+        bad_ext = tmp_path / "doc.txt"
+        bad_ext.write_text("hi", encoding="utf-8")
+        empty_img = tmp_path / "empty.png"
+        empty_img.write_bytes(b"")
+        good_img = tmp_path / "ok.png"
+        good_img.write_bytes(b"\x89PNG\r\n\x1a\n")
+        for bad_images in ([], "not-list", ["relative.png"], [str(tmp_path / "missing.png")], [str(bad_ext)], [str(empty_img)], [str(good_img)] * 9):
+            with pytest.raises(ValueError):
+                m.submit("a", prompt="img", cwd=str(tmp_path), images=bad_images)
+        for bad_schema in (["not-dict"], {"bad": float("nan")}, {"k": "x" * 70000}):
+            with pytest.raises(ValueError):
+                m.submit("a", prompt="schema", cwd=str(tmp_path), output_schema=bad_schema)
+
+        with pytest.raises(ValueError, match="branch"):
+            m.submit_review("a", cwd=str(tmp_path), target_type="base_branch")
+        with pytest.raises(ValueError, match="uncommitted_changes"):
+            m.submit_review("a", cwd=str(tmp_path), target_type="uncommitted_changes", branch="main")
+        with pytest.raises(ValueError, match="ephemeral"):
+            m.submit_review("a", cwd=str(tmp_path), thread_id=src_tid, ephemeral=True)
+
+        # 5. Native review jobs reject codex_steer.
+        rev = m.submit_review("a", cwd=str(tmp_path), title="wait-rev", target_type="custom", instructions="check")
+        # Wait until running or submit with prompt="wait" directly via _enqueue? Notice submit_review sets prompt=default_title.
+        rev2 = m.submit_review("a", cwd=str(tmp_path), target_type="custom", instructions="wait-rev")
+        await asyncio.sleep(0)
+        with pytest.raises(ValueError, match="do not support steering"):
+            await m.steer("a", rev2["id"], "more")
+        gates[rev2["id"]].set()
+        await m.result("a", rev2["id"], 1)
+    finally:
+        await m.shutdown()
