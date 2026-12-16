@@ -34,34 +34,6 @@ def _read_local_codex_defaults() -> dict[str, str | None]:
     }
 
 
-async def read_codex_defaults(client=None) -> dict[str, str | None]:
-    """Read effective Codex model/effort via config/read when available, else local config.toml."""
-    fallback = _read_local_codex_defaults()
-    if client is None:
-        return fallback
-    try:
-        response = await client.request("config/read", {"includeLayers": False})
-    except Exception:
-        return fallback
-    config = getattr(response, "config", None)
-    if config is None and isinstance(response, dict):
-        config = response.get("config")
-    if isinstance(config, dict):
-        raw_model = config.get("model")
-        raw_effort = config.get("model_reasoning_effort") or config.get("modelReasoningEffort")
-    elif config is not None:
-        raw_model = getattr(config, "model", None)
-        raw_effort = getattr(config, "model_reasoning_effort", None) or getattr(config, "modelReasoningEffort", None)
-    else:
-        return fallback
-    model = _clean_str(raw_model)
-    effort = _clean_str(raw_effort)
-    return {
-        "model": model if model is not None else fallback["model"],
-        "effort": effort if effort is not None else fallback["effort"],
-    }
-
-
 async def list_models():
     await runtime.prepare_runtime()
     cwd = Path(os.environ["PLUGIN_DATA"])
@@ -96,7 +68,6 @@ class ModelCatalog:
     def __init__(self):
         self._models = []
         self._loaded = False
-        self._codex_defaults: dict[str, str | None] | None = None
         self._pending: asyncio.Task | None = None
 
     async def get(self, *, refresh):
@@ -108,15 +79,12 @@ class ModelCatalog:
         return {"models": self._models, "cached": self._loaded}
 
     def codex_defaults(self) -> dict[str, str | None]:
-        """Return cached Codex config defaults or read local config.toml without spawning a subprocess."""
-        if self._codex_defaults is not None:
-            return dict(self._codex_defaults)
+        """Read local Codex config.toml defaults without spawning a subprocess."""
         return _read_local_codex_defaults()
 
     async def _load(self):
         self._models = await list_models()
         self._loaded = True
-        self._codex_defaults = await read_codex_defaults()
 
     def _refresh_done(self, task):
         self._pending = None

@@ -1,9 +1,7 @@
-import asyncio
 from contextlib import asynccontextmanager
 import sqlite3
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from openai_codex.generated.v2_all import ThreadTurnsListResponse

@@ -40,11 +40,10 @@ class Launcher(unittest.TestCase):
 
                 with patch.object(launcher, "local_candidates", return_value=["path-cli", "desktop-cli"]), \
                      patch.object(launcher.subprocess, "run", side_effect=run):
-                    self.assertEqual(launcher.find_compatible_cli("python", {}), "desktop-cli")
+                    self.assertEqual(launcher.probe_compatible_cli("python", {}), ("desktop-cli", "exec"))
 
     def test_no_local_candidate(self):
         with patch.object(launcher, "local_candidates", return_value=[]):
-            self.assertIsNone(launcher.find_compatible_cli("python", {}))
             self.assertEqual(launcher.probe_compatible_cli("python", {}), (None, ""))
 
     def test_probe_compatible_cli_prefers_exec_and_falls_back(self):

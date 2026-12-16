@@ -46,10 +46,6 @@ def probe_compatible_cli(python, env):
     return None, ""
 
 
-def find_compatible_cli(python, env):
-    return probe_compatible_cli(python, env)[0]
-
-
 def main():
     root = Path(os.environ["PLUGIN_ROOT"]).resolve()
     data = Path(os.environ["PLUGIN_DATA"]).resolve()

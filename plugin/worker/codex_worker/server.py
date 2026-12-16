@@ -88,25 +88,15 @@ MISSING_CONVERSATION_CODE = "missing_conversation_id"
 MISSING_CONVERSATION_MESSAGE = "Open Codex Worker in an Antigravity App conversation."
 
 
-class MissingConversationIdError(ValueError):
-    """Raised when a tool call lacks antigravity.google/conversation_id."""
-
-
 def optional_chat_id(ctx: Context) -> str | None:
     meta = ctx.request_context.meta
     if hasattr(meta, "model_dump"):
         meta = meta.model_dump(by_alias=True, exclude_none=True)
     value = (meta or {}).get("antigravity.google/conversation_id")
-    if not isinstance(value, str) or not value.strip():
+    if not isinstance(value, str):
         return None
-    return value
-
-
-def chat_id(ctx: Context) -> str:
-    value = optional_chat_id(ctx)
-    if value is None:
-        raise MissingConversationIdError(MISSING_CONVERSATION_MESSAGE)
-    return value
+    cleaned = value.strip()
+    return cleaned or None
 
 
 def waiting_queue_state() -> dict:
@@ -199,11 +189,11 @@ async def codex_monitor(ctx: Context) -> CallToolResult:
 @apps.tool(resource_uri=uri, visibility=["app"], annotations=READ_ONLY)
 async def codex_history(ctx: Context, job_id: str, cursor: Annotated[str, Field(max_length=4096)] | None = None) -> CallToolResult:
     """Read a page of this job's conversation up to its turn, or continue a long message."""
-    try:
-        chat = chat_id(ctx).strip()
-        data = await read_history(chat, manager.get_job(chat, job_id), cursor)
-    except MissingConversationIdError:
+    chat = optional_chat_id(ctx)
+    if chat is None:
         return missing_conversation_result()
+    try:
+        data = await read_history(chat, manager.get_job(chat, job_id), cursor)
     except HistoryCursorExpired as exc:
         return CallToolResult(
             content=[TextContent(type="text", text=str(exc))], is_error=True,
@@ -229,10 +219,11 @@ async def codex_diff(
     limit: Annotated[int, Field(ge=1, le=262144)] = 65536,
 ) -> CallToolResult:
     """Read a chunk of a job's recorded unified diff for the monitor panel."""
-    try:
-        job = manager.get_job(chat_id(ctx).strip(), job_id)
-    except MissingConversationIdError:
+    chat = optional_chat_id(ctx)
+    if chat is None:
         return missing_conversation_result()
+    try:
+        job = manager.get_job(chat, job_id)
     except ValueError as exc:
         return CallToolResult(content=[TextContent(type="text", text=str(exc))], is_error=True)
     full_diff, source_truncated, _ = job.get_diff(path=path)

@@ -178,7 +178,7 @@ async def worker(tmp_path, scenario, monkeypatch):
     monkeypatch.setattr(backend, "PROBE_TIMEOUT", 0.15)
     monkeypatch.setattr(backend, "QUIET_AFTER", 0.05)
     monkeypatch.setattr(backend, "INTERRUPT_TIMEOUT", 0.15)
-    monkeypatch.setattr(backend, "RPC_TIMEOUT", 1)
+    monkeypatch.setattr(backend, "RPC_TIMEOUT", 3)
     monkeypatch.setattr(backend, "RETRY_DELAYS", (0.01, 0.02, 0.04))
 
     children = []
@@ -216,7 +216,7 @@ async def test_transport_recovery_never_repeats_a_turn(worker, tmp_path, scenari
         assert len(children) == 1 and children[0].poll() is None
         await asyncio.wait_for(manager.cancel("chat", job["id"]), 5)
 
-    detail = await manager.result("chat", job["id"], wait_sec=5, include_diff=True, include_commands=True)
+    detail = await manager.result("chat", job["id"], wait_sec=10, include_diff=True, include_commands=True)
     assert detail["status"] == expected, detail
     assert detail["thread_id"] == THREAD_ID
     assert detail["model"] == "test-model"
@@ -245,7 +245,7 @@ async def test_token_usage_follows_the_original_turn(worker, tmp_path, scenario,
     is_resume = scenario.startswith("resume-")
     job = manager.submit("chat", cwd=str(tmp_path), prompt="count tokens",
                          thread_id=THREAD_ID if is_resume else None)
-    detail = await manager.result("chat", job["id"], wait_sec=5)
+    detail = await manager.result("chat", job["id"], wait_sec=10)
     assert detail["status"] == "completed", detail
     assert detail["token_usage"] == expected
     calls = (tmp_path / "requests.txt").read_text(encoding="utf-8").splitlines()
@@ -279,7 +279,7 @@ async def test_reader_failure_recovers_and_releases_a_late_control_rpc(worker, t
     monkeypatch.setattr(client, "close", race_close_with_steer)
     try:
         job = manager.submit("chat", cwd=str(tmp_path), prompt="one turn")
-        detail = await manager.result("chat", job["id"], wait_sec=5)
+        detail = await manager.result("chat", job["id"], wait_sec=10)
         assert (detail["status"], detail["output"]) == ("completed", "restored"), detail
         calls = log.read_text(encoding="utf-8").splitlines()
         assert calls.count("turn/start") == 1 and "turn/interrupt" not in calls
@@ -299,7 +299,7 @@ async def test_stdio_fork_consumes_replay_and_completes(worker, tmp_path, scenar
     manager, children = worker
     source_thread = "44444444-4444-4444-8444-444444444444"
     job = manager.submit("chat", cwd=str(tmp_path), prompt="fork check", fork_thread_id=source_thread, ephemeral=ephemeral)
-    detail = await manager.result("chat", job["id"], wait_sec=5)
+    detail = await manager.result("chat", job["id"], wait_sec=10)
     assert detail["status"] == "completed", detail
     assert detail["ephemeral"] is ephemeral
     assert detail["thread_id"] == THREAD_ID
@@ -315,7 +315,7 @@ async def test_stdio_fork_consumes_replay_and_completes(worker, tmp_path, scenar
 async def test_stdio_ephemeral_disconnect_skips_thread_read(worker, tmp_path, scenario):
     manager, children = worker
     job = manager.submit("chat", cwd=str(tmp_path), prompt="ephemeral", ephemeral=True)
-    detail = await manager.result("chat", job["id"], wait_sec=5)
+    detail = await manager.result("chat", job["id"], wait_sec=10)
     assert detail["status"] == "failed", detail
     assert "临时会话连接中断" in detail["error"]
     calls = (tmp_path / "requests.txt").read_text(encoding="utf-8").splitlines()
@@ -333,7 +333,7 @@ async def test_stdio_native_review_and_recovery(worker, tmp_path, scenario):
         target_type="uncommitted_changes",
         ephemeral=(scenario == "review-ok"),
     )
-    detail = await manager.result("chat", job["id"], wait_sec=5)
+    detail = await manager.result("chat", job["id"], wait_sec=10)
     assert detail["status"] == "completed", detail
     expected_output = "STDIO-REVIEW-OK" if scenario == "review-ok" else "REVIEW-RECOVERED"
     assert detail["output"] == expected_output

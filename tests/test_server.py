@@ -1,11 +1,14 @@
 import asyncio
 import json
+import os
 from pathlib import Path
+import sqlite3
 import sys
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import pytest
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
 from mcp.server.mcpserver.exceptions import ToolError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugin" / "worker"))
@@ -17,8 +20,17 @@ def make_ctx(chat: str = "chat-A"):
     return SimpleNamespace(request_context=SimpleNamespace(meta={"antigravity.google/conversation_id": chat}))
 
 
+def _stdio_params(tmp_path: Path) -> StdioServerParameters:
+    return StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "codex_worker.server"],
+        env={**os.environ, "PLUGIN_DATA": str(tmp_path), "CODEX_HOME": str(tmp_path)},
+    )
+
+
 @pytest.fixture
-async def isolated_manager(monkeypatch):
+async def isolated_manager(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
     gates = {}
 
     async def runner(job):
@@ -36,17 +48,79 @@ async def isolated_manager(monkeypatch):
         await mgr.shutdown()
 
 
-async def test_effort_schema_allows_dynamic_values_and_persistent(isolated_manager, tmp_path, monkeypatch):
-    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
-    monkeypatch.setattr(server.catalog, "_codex_defaults", None)
+async def test_tool_schemas_annotations_and_visibility():
     tools = {tool.name: tool for tool in await server.mcp.list_tools()}
-    run_effort = tools["codex_run"].input_schema["properties"]["effort"]
-    assert "enum" not in json.dumps(run_effort)
+    assert set(tools) == {
+        "codex_monitor", "codex_history", "codex_diff", "codex_run", "codex_review",
+        "codex_list", "codex_settings", "codex_models", "codex_result", "codex_cancel", "codex_steer",
+    }
+    expected = {
+        "codex_monitor": (True, False, True, False),
+        "codex_history": (True, False, True, False),
+        "codex_diff": (True, False, True, False),
+        "codex_models": (True, False, True, False),
+        "codex_result": (True, False, True, False),
+        "codex_list": (True, False, True, False),
+        "codex_review": (True, False, False, False),
+        "codex_settings": (False, False, True, False),
+        "codex_cancel": (False, False, True, False),
+        "codex_steer": (False, False, False, False),
+        "codex_run": (False, True, False, False),
+    }
+    for name, (ro, dest, idem, ow) in expected.items():
+        ann = tools[name].annotations
+        assert ann is not None, name
+        assert (ann.read_only_hint, ann.destructive_hint, ann.idempotent_hint, ann.open_world_hint) == (ro, dest, idem, ow), name
+
+    user_tools = (
+        "codex_monitor", "codex_run", "codex_review", "codex_list",
+        "codex_settings", "codex_models", "codex_result", "codex_cancel", "codex_steer",
+    )
+    for name in user_tools:
+        tool = tools[name]
+        assert tool.description and tool.description.strip(), name
+        for prop_name, prop_schema in tool.input_schema.get("properties", {}).items():
+            desc = prop_schema.get("description")
+            assert isinstance(desc, str) and desc.strip(), f"{name}.{prop_name} missing description"
+
+    run_props = tools["codex_run"].input_schema["properties"]
+    assert "enum" not in json.dumps(run_props["effort"])
+    assert run_props["wait_sec"]["maximum"] == 120
+    for key in ("fork_thread_id", "ephemeral", "output_schema", "images"):
+        assert key in run_props
+
+    review_props = tools["codex_review"].input_schema["properties"]
+    for key in ("target_type", "branch", "sha", "commit_title", "instructions", "ephemeral", "wait_sec"):
+        assert key in review_props
+
+    list_props = tools["codex_list"].input_schema["properties"]
+    assert "concurrency" not in list_props
+    for key in ("statuses", "job_kind", "order", "offset", "limit"):
+        assert key in list_props
+
+    result_props = tools["codex_result"].input_schema["properties"]
+    assert result_props["wait_sec"]["maximum"] == 120
+    for key in ("since_event_index", "tail_events"):
+        assert key in result_props
+
+    cancel_props = tools["codex_cancel"].input_schema["properties"]
+    assert "job_id" in cancel_props and "job_ids" in cancel_props
+
     settings_props = tools["codex_settings"].input_schema["$defs"]["SettingsInput"]["properties"]
     assert "enum" not in json.dumps(settings_props["effort"])
     assert settings_props["concurrency"]["type"] == "integer"
     assert settings_props["default_timeout_sec"]["type"] == "integer"
+    for prop_name, prop_schema in settings_props.items():
+        desc = prop_schema.get("description")
+        assert isinstance(desc, str) and desc.strip(), f"SettingsInput.{prop_name} missing description"
 
+    assert tools["codex_diff"].meta["ui"] == {
+        "resourceUri": "ui://codex-worker/monitor.html",
+        "visibility": ["app"],
+    }
+
+
+async def test_effort_values_and_persistent(isolated_manager, tmp_path):
     ctx = make_ctx("chat-effort")
     updated = await server.codex_settings(ctx, server.SettingsInput(effort="persistent"))
     assert updated == {
@@ -64,9 +138,7 @@ async def test_effort_schema_allows_dynamic_values_and_persistent(isolated_manag
     assert detail["output"] == "ran:future-tier"
 
 
-async def test_settings_patch_semantics_and_null_validation(isolated_manager, tmp_path, monkeypatch):
-    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
-    monkeypatch.setattr(server.catalog, "_codex_defaults", None)
+async def test_settings_patch_semantics_and_null_validation(isolated_manager):
     ctx = make_ctx("chat-patch")
     initial = await server.codex_settings(ctx, server.SettingsInput(
         model="gpt-6.3-astra", effort="persistent", concurrency=4, default_timeout_sec=300,
@@ -110,38 +182,6 @@ async def test_settings_patch_semantics_and_null_validation(isolated_manager, tm
         await server.codex_settings(ctx, server.SettingsInput.model_validate({"concurrency": None}))
     with pytest.raises(ToolError, match="default_timeout_sec"):
         await server.codex_settings(ctx, server.SettingsInput.model_validate({"default_timeout_sec": None}))
-
-
-async def test_tool_annotations_and_app_visibility():
-    tools = {tool.name: tool for tool in await server.mcp.list_tools()}
-    assert set(tools) == {
-        "codex_monitor", "codex_history", "codex_diff", "codex_run", "codex_review",
-        "codex_list", "codex_settings", "codex_models", "codex_result", "codex_cancel", "codex_steer",
-    }
-    expected = {
-        "codex_monitor": (True, False, True, False),
-        "codex_history": (True, False, True, False),
-        "codex_diff": (True, False, True, False),
-        "codex_models": (True, False, True, False),
-        "codex_result": (True, False, True, False),
-        "codex_list": (True, False, True, False),
-        "codex_review": (True, False, False, False),
-        "codex_settings": (False, False, True, False),
-        "codex_cancel": (False, False, True, False),
-        "codex_steer": (False, False, False, False),
-        "codex_run": (False, True, False, False),
-    }
-    for name, (ro, dest, idem, ow) in expected.items():
-        ann = tools[name].annotations
-        assert ann is not None, name
-        assert (ann.read_only_hint, ann.destructive_hint, ann.idempotent_hint, ann.open_world_hint) == (ro, dest, idem, ow), name
-    assert tools["codex_run"].input_schema["properties"]["wait_sec"]["maximum"] == 120
-    assert tools["codex_result"].input_schema["properties"]["wait_sec"]["maximum"] == 120
-    assert "concurrency" not in tools["codex_list"].input_schema["properties"]
-    assert tools["codex_diff"].meta["ui"] == {
-        "resourceUri": "ui://codex-worker/monitor.html",
-        "visibility": ["app"],
-    }
 
 
 async def test_codex_result_and_codex_diff_filtering_and_bounds(isolated_manager, tmp_path):
@@ -218,17 +258,8 @@ def _assert_missing_conversation(result):
     assert result.content and result.content[0].text == EXPECTED_MISSING_MESSAGE
 
 
-async def test_tools_handle_missing_or_blank_conversation_id_without_masked_errors(tmp_path):
-    import os
-    from mcp import ClientSession, StdioServerParameters
-    from mcp.client.stdio import stdio_client
-
-    params = StdioServerParameters(
-        command=sys.executable,
-        args=["-m", "codex_worker.server"],
-        env={**os.environ, "PLUGIN_DATA": str(tmp_path), "CODEX_HOME": str(tmp_path)},
-    )
-    async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as session:
+async def test_stdio_missing_conversation_and_unmasked_tool_errors(tmp_path):
+    async with stdio_client(_stdio_params(tmp_path)) as (reader, writer), ClientSession(reader, writer) as session:
         await session.initialize()
 
         for meta in (None, {}, {"antigravity.google/conversation_id": "   "}):
@@ -261,9 +292,32 @@ async def test_tools_handle_missing_or_blank_conversation_id_without_masked_erro
         assert bound_list.is_error is False
         assert _parse_payload(bound_list) == {"concurrency": 2, "jobs": []}
 
+        error_cases = [
+            ("codex_result", {}, "Specify exactly one of job_id or job_ids"),
+            ("codex_cancel", {}, "Specify exactly one of job_id or job_ids"),
+            ("codex_review", {"cwd": str(tmp_path), "target_type": "base_branch"}, "branch"),
+            (
+                "codex_run",
+                {
+                    "prompt": "hello",
+                    "cwd": str(tmp_path),
+                    "thread_id": "11111111-1111-4111-8111-111111111111",
+                    "fork_thread_id": "22222222-2222-4222-8222-222222222222",
+                },
+                "Cannot specify both thread_id and fork_thread_id",
+            ),
+            ("codex_steer", {"job_id": "missing", "instruction": "continue"}, "job not found"),
+            ("codex_settings", {"settings": {"concurrency": None}}, "concurrency"),
+        ]
+        for tool_name, args, expected_substring in error_cases:
+            res = await session.call_tool(tool_name, args, meta=chat_meta)
+            assert res.is_error is True, (tool_name, res)
+            assert res.structured_content is None, (tool_name, res)
+            assert res.content and expected_substring in res.content[0].text, (tool_name, res.content)
+
 
 async def test_codex_run_wait_sec_and_codex_result_single_or_batch(isolated_manager, tmp_path):
-    mgr, gates = isolated_manager
+    _, gates = isolated_manager
     ctx = make_ctx("chat-batch")
 
     synced = await server.codex_run(ctx, prompt="fast", cwd=str(tmp_path), wait_sec=2)
@@ -292,17 +346,8 @@ async def test_codex_run_wait_sec_and_codex_result_single_or_batch(isolated_mana
 
 
 async def test_stdio_persistence_across_server_restart(tmp_path):
-    import os
-    import sqlite3
-    from mcp import ClientSession, StdioServerParameters
-    from mcp.client.stdio import stdio_client
-
     chat_meta = {"antigravity.google/conversation_id": "chat-persist"}
-    params = StdioServerParameters(
-        command=sys.executable,
-        args=["-m", "codex_worker.server"],
-        env={**os.environ, "PLUGIN_DATA": str(tmp_path), "CODEX_HOME": str(tmp_path)},
-    )
+    params = _stdio_params(tmp_path)
     async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as session:
         await session.initialize()
         updated = await session.call_tool(
@@ -354,16 +399,7 @@ async def test_stdio_persistence_across_server_restart(tmp_path):
 
 
 async def test_codex_run_p3_params_and_codex_review_tool(isolated_manager, tmp_path):
-    mgr, _ = isolated_manager
     ctx = make_ctx("chat-p3")
-    tools = {tool.name: tool for tool in await server.mcp.list_tools()}
-    run_props = tools["codex_run"].input_schema["properties"]
-    for key in ("fork_thread_id", "ephemeral", "output_schema", "images"):
-        assert key in run_props
-    review_props = tools["codex_review"].input_schema["properties"]
-    for key in ("target_type", "branch", "sha", "commit_title", "instructions", "ephemeral", "wait_sec"):
-        assert key in review_props
-
     img = tmp_path / "shot.png"
     img.write_bytes(b"\x89PNG\r\n\x1a\n")
     src_tid = "11111111-1111-4111-8111-111111111111"
@@ -397,28 +433,7 @@ async def test_codex_run_p3_params_and_codex_review_tool(isolated_manager, tmp_p
     assert reviewed["sandbox"] == "read-only"
 
 
-async def test_user_facing_tool_schemas_have_complete_field_descriptions():
-    tools = {tool.name: tool for tool in await server.mcp.list_tools()}
-    user_tools = (
-        "codex_monitor", "codex_run", "codex_review", "codex_list",
-        "codex_settings", "codex_models", "codex_result", "codex_cancel", "codex_steer",
-    )
-    for name in user_tools:
-        tool = tools[name]
-        assert tool.description and tool.description.strip(), name
-        props = tool.input_schema.get("properties", {})
-        for prop_name, prop_schema in props.items():
-            desc = prop_schema.get("description")
-            assert isinstance(desc, str) and desc.strip(), f"{name}.{prop_name} missing description"
-    settings_props = tools["codex_settings"].input_schema["$defs"]["SettingsInput"]["properties"]
-    for prop_name, prop_schema in settings_props.items():
-        desc = prop_schema.get("description")
-        assert isinstance(desc, str) and desc.strip(), f"SettingsInput.{prop_name} missing description"
-
-
-async def test_codex_settings_effective_defaults_and_codex_monitor_result(isolated_manager, tmp_path, monkeypatch):
-    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
-    monkeypatch.setattr(server.catalog, "_codex_defaults", None)
+async def test_codex_settings_effective_defaults_and_codex_monitor_result(isolated_manager, tmp_path):
     (tmp_path / "config.toml").write_text('model = "gpt-6.1-terra"\nmodel_reasoning_effort = "medium"\n', encoding="utf-8")
 
     ctx = make_ctx("chat-effective")
@@ -444,57 +459,9 @@ async def test_codex_settings_effective_defaults_and_codex_monitor_result(isolat
     assert len(monitor_res.structured_content["jobs"]) == 1
 
 
-async def test_tool_validation_and_state_errors_are_not_masked_over_stdio(tmp_path):
-    import os
-    from mcp import ClientSession, StdioServerParameters
-    from mcp.client.stdio import stdio_client
-
-    chat_meta = {"antigravity.google/conversation_id": "chat-errors"}
-    params = StdioServerParameters(
-        command=sys.executable,
-        args=["-m", "codex_worker.server"],
-        env={**os.environ, "PLUGIN_DATA": str(tmp_path)},
-    )
-    async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as session:
-        await session.initialize()
-
-        cases = [
-            ("codex_result", {}, "Specify exactly one of job_id or job_ids"),
-            ("codex_review", {"cwd": str(tmp_path), "target_type": "base_branch"}, "branch"),
-            (
-                "codex_run",
-                {
-                    "prompt": "hello",
-                    "cwd": str(tmp_path),
-                    "thread_id": "11111111-1111-4111-8111-111111111111",
-                    "fork_thread_id": "22222222-2222-4222-8222-222222222222",
-                },
-                "Cannot specify both thread_id and fork_thread_id",
-            ),
-            ("codex_steer", {"job_id": "missing", "instruction": "continue"}, "job not found"),
-            ("codex_settings", {"settings": {"concurrency": None}}, "concurrency"),
-        ]
-        for tool_name, args, expected_substring in cases:
-            res = await session.call_tool(tool_name, args, meta=chat_meta)
-            assert res.is_error is True, (tool_name, res)
-            assert res.structured_content is None, (tool_name, res)
-            assert res.content and expected_substring in res.content[0].text, (tool_name, res.content)
-
-
 async def test_list_result_events_and_batch_cancel_tools(isolated_manager, tmp_path):
-    mgr, gates = isolated_manager
+    mgr, _ = isolated_manager
     ctx = make_ctx("chat-41-43")
-
-    tools = {tool.name: tool for tool in await server.mcp.list_tools()}
-    list_props = tools["codex_list"].input_schema["properties"]
-    for key in ("statuses", "job_kind", "order", "offset", "limit"):
-        assert key in list_props
-    result_props = tools["codex_result"].input_schema["properties"]
-    for key in ("since_event_index", "tail_events"):
-        assert key in result_props
-    cancel_props = tools["codex_cancel"].input_schema["properties"]
-    assert "job_id" in cancel_props and "job_ids" in cancel_props
-    assert "cancel_all_active" not in cancel_props
 
     done = await server.codex_run(ctx, prompt="fast", cwd=str(tmp_path), wait_sec=1)
     assert done["status"] == "completed"

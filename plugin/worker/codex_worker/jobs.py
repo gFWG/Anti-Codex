@@ -8,7 +8,7 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -571,7 +571,7 @@ class Job:
         _, _, diff_bytes = self.get_diff()
         events = [{"time": _round_ts(event["time"]), "text": event["text"]} for event in self.events]
         return self.summary() | {
-            "output": output, "token_usage": self.token_usage,
+            "output": output,
             "error": self.error, "events": events,
             "files": self._files_with_stats(), "events_omitted": self.events_omitted,
             "files_omitted": self.files_omitted,
@@ -1114,18 +1114,13 @@ class Manager:
         else:
             base_index = job.events_omitted
             all_events = detail["events"]
-            next_event_index = base_index + len(all_events)
+            detail["next_event_index"] = base_index + len(all_events)
             if since_event_index is not None:
                 start = max(0, since_event_index - base_index)
                 detail["events"] = all_events[start:]
-                detail["next_event_index"] = next_event_index
                 detail["events_truncated_before_cursor"] = since_event_index < base_index
             elif tail_events is not None:
                 detail["events"] = all_events[-tail_events:]
-                detail["next_event_index"] = next_event_index
-            else:
-                detail["events"] = all_events
-                detail["next_event_index"] = next_event_index
         if include_commands:
             detail["commands"] = list(job.commands)
             detail["commands_omitted"] = job.commands_omitted
@@ -1227,7 +1222,7 @@ class Manager:
                 self._persist_job(job)
                 cancelled_queued = True
         for job in to_cancel:
-            if job.id not in already_terminal_ids and not job.done.is_set():
+            if not job.done.is_set():
                 self._request_cancel(job, "cancelled")
         if cancelled_queued:
             self._schedule()

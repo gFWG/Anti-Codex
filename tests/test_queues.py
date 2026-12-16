@@ -673,8 +673,9 @@ async def test_cancel_feedback_resumable_and_rounded_timings(tmp_path):
         assert fast["resumable"] is False
         done = await m.result("a", fast["id"], 1)
         assert done["resumable"] is True
-        assert len(str(done["elapsed_sec"]).split(".")[-1]) <= 2
-        assert len(str(done["created_at"]).split(".")[-1]) <= 3
+        assert done["elapsed_sec"] == round(done["elapsed_sec"], 2)
+        assert done["created_at"] == round(done["created_at"], 3)
+        assert done["events"] and all(ev["time"] == round(ev["time"], 3) for ev in done["events"])
 
         cancel_completed = await m.cancel("a", fast["id"])
         assert cancel_completed["cancelled"] is False
