@@ -314,3 +314,91 @@ async def test_v1_to_v2_migration_and_p3_metadata_persistence(tmp_path):
     assert by_id["eph-crash"]["status"] == "interrupted"
     assert "临时会话" in mgr2.get_job("chat-v1", "eph-crash").error
     await mgr2.shutdown()
+
+
+def test_default_lock_released_on_close(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("PLUGIN_DATA", str(tmp_path))
+    first = StateStore.open_default()
+    assert first is not None
+    try:
+        assert StateStore.open_default() is None
+        assert "Another Worker" in capsys.readouterr().err
+    finally:
+        first.close()
+    reopened = StateStore.open_default()
+    assert reopened is not None
+    reopened.close()
+
+
+def test_exclusive_lock_preserves_database(tmp_path):
+    path = tmp_path / "state.db"
+    StateStore(path).close()
+    raw = sqlite3.connect(path, isolation_level=None)
+    try:
+        raw.execute("INSERT INTO chat_settings VALUES ('saved', NULL, NULL, 3, 600, 1)")
+        raw.execute("BEGIN EXCLUSIVE")
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            StateStore(path)
+        assert not list(tmp_path.glob("*.corrupt-*"))
+    finally:
+        raw.close()
+    store = StateStore(path)
+    loaded = store.load(max_chats=1, max_chat_jobs=1, max_jobs=1)
+    assert loaded.preferences["saved"].concurrency == 3
+    store.close()
+
+
+@pytest.mark.parametrize("fail_main", [True, False])
+def test_backup_move_failure_preserves_sidecars(tmp_path, monkeypatch, fail_main, capsys):
+    from codex_worker.store import _backup_corrupt_db
+
+    path = tmp_path / "state.db"
+    wal = tmp_path / "state.db-wal"
+    path.write_bytes(b"garbage")
+    wal.write_bytes(b"data")
+    replace = Path.replace
+
+    def fail_move(self, target):
+        if self == (path if fail_main else wal):
+            raise PermissionError("busy")
+        return replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", fail_move)
+    if fail_main:
+        with pytest.raises(PermissionError):
+            _backup_corrupt_db(path)
+        assert path.read_bytes() == b"garbage"
+    else:
+        _backup_corrupt_db(path)
+        assert "busy" in capsys.readouterr().err
+        assert next(tmp_path.glob("state.db.corrupt-*")).read_bytes() == b"garbage"
+    assert wal.read_bytes() == b"data"
+
+
+async def test_restored_terminal_times_and_thread_ids(tmp_path, capsys):
+    async def runner(job):
+        pass
+
+    store = StateStore(tmp_path / "state.db")
+    store._conn.executemany(
+        """INSERT INTO job_index
+           (id, chat, title, status, cwd, sandbox, timeout_sec, created_at, started_at,
+            last_event_at, ended_at, updated_at, thread_id, forked_from_thread_id)
+           VALUES (?, 'chat', 'task', 'completed', ?, 'read-only', 600, 1, ?, ?, ?, 10, ?, ?)""",
+        [(str(i), str(tmp_path), 2 if i else None, 3 if i >= 2 else None,
+          None if i < 3 else 4, "bad" if i == 1 else None,
+          "bad" if i == 1 else "A" * 32) for i in range(MAX_CHAT_JOBS)],
+    )
+    mgr = Manager(runner, store=store)
+    jobs = {job.id: job for job in mgr.queues["chat"]}
+    assert [jobs[str(i)].ended_at for i in range(3)] == [1, 2, 3]
+    assert jobs["1"].thread_id is jobs["1"].forked_from_thread_id is None
+    assert jobs["2"].forked_from_thread_id == "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    warnings = capsys.readouterr().err
+    assert "invalid thread_id" in warnings and "invalid forked_from_thread_id" in warnings
+    jobs["0"].ended_at = None  # Exercise the in-memory eviction fallback too.
+    submitted = mgr.submit("chat", prompt="next", cwd=str(tmp_path),
+                           thread_id="12345678-1234-1234-1234-123456789abc")
+    assert jobs["0"] not in mgr.queues["chat"]
+    await mgr.result("chat", submitted["id"], 1)
+    await mgr.shutdown()

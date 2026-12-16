@@ -8,7 +8,8 @@ from pathlib import Path
 import sqlite3
 import sys
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, BinaryIO
+import uuid
 
 from .jobs import (
     ChatSettings,
@@ -126,20 +127,40 @@ def _backup_corrupt_db(path: Path) -> None:
         if not candidate.exists():
             break
         suffix += 1
-    try:
-        if path.exists():
-            path.replace(candidate)
-        for sidecar in ("-wal", "-shm", "-journal"):
-            sidecar_path = Path(f"{path}{sidecar}")
+    path.replace(candidate)
+    for sidecar in ("-wal", "-shm", "-journal"):
+        sidecar_path = Path(f"{path}{sidecar}")
+        try:
             if sidecar_path.exists():
-                sidecar_target = Path(f"{candidate}{sidecar}")
-                try:
-                    sidecar_path.replace(sidecar_target)
-                except OSError:
-                    sidecar_path.unlink(missing_ok=True)
-        _warn(f"Backed up corrupt state database to {candidate}")
-    except OSError as exc:
-        _warn(f"Failed to back up corrupt state database {path}: {exc}")
+                sidecar_path.replace(Path(f"{candidate}{sidecar}"))
+        except OSError as exc:
+            _warn(f"Failed to back up {sidecar_path}: {exc}")
+    _warn(f"Backed up corrupt state database to {candidate}")
+
+
+def _lock_instance(handle: BinaryIO) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _thread_uuid(row: sqlite3.Row, field: str) -> str | None:
+    value = row[field]
+    if value is None:
+        return None
+    if isinstance(value, str):
+        try:
+            return str(uuid.UUID(value))
+        except ValueError:
+            pass
+    _warn(f"Ignoring invalid {field} for job {row['id']}")
+    return None
 
 
 def _parse_token_usage(raw: str | None) -> dict[str, int] | None:
@@ -174,6 +195,7 @@ class StateStore:
     """SQLite-backed eager persistence store for chat settings and job metadata."""
 
     def __init__(self, path: str | Path):
+        self._lock_file: BinaryIO | None = None
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._conn: sqlite3.Connection | None = self._open_connection()
@@ -184,22 +206,37 @@ class StateStore:
         if not isinstance(raw, str) or not raw.strip():
             return None
         try:
-            return cls(Path(raw.strip()) / "state.db")
+            directory = Path(raw.strip())
+            directory.mkdir(parents=True, exist_ok=True)
+            handle = (directory / "state.lock").open("a+b")
+            try:
+                try:
+                    _lock_instance(handle)
+                except (PermissionError, BlockingIOError) as exc:
+                    _warn(f"Another Worker instance is running ({exc}); continuing in-memory without persistence.")
+                    return None
+                store = cls(directory / "state.db")
+                store._lock_file = handle
+                handle = None
+                return store
+            finally:
+                if handle is not None:
+                    handle.close()
         except (OSError, sqlite3.Error) as exc:
             _warn(f"State persistence disabled ({exc}); continuing in-memory.")
             return None
 
     def _connect_and_init(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.path), timeout=5.0, isolation_level=None)
+        conn = sqlite3.connect(str(self.path), timeout=0.25, isolation_level=None)
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA busy_timeout=5000")
             with conn:
                 conn.executescript(_SCHEMA_SQL)
                 _migrate(conn)
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            conn.execute("PRAGMA busy_timeout=5000")
         except Exception:
             conn.close()
             raise
@@ -207,7 +244,14 @@ class StateStore:
 
     def _open_connection(self) -> sqlite3.Connection:
         try:
+            for _ in range(3):
+                try:
+                    return self._connect_and_init()
+                except sqlite3.OperationalError:
+                    time.sleep(0.5)
             return self._connect_and_init()
+        except sqlite3.OperationalError:
+            raise
         except sqlite3.DatabaseError as exc:
             _warn(f"State database {self.path} is unreadable ({exc}); recreating.")
             _backup_corrupt_db(self.path)
@@ -276,7 +320,7 @@ class StateStore:
                 started_at = float(row["started_at"]) if row["started_at"] is not None else None
                 ended_at = float(row["ended_at"]) if row["ended_at"] is not None else None
                 last_event_at = float(row["last_event_at"]) if row["last_event_at"] is not None else None
-                thread_id = row["thread_id"] if isinstance(row["thread_id"], str) and row["thread_id"] else None
+                thread_id = _thread_uuid(row, "thread_id")
                 turn_id = row["turn_id"] if isinstance(row["turn_id"], str) and row["turn_id"] else None
                 model = row["model"] if isinstance(row["model"], str) and row["model"] else None
                 effort = row["effort"] if isinstance(row["effort"], str) and row["effort"] else None
@@ -287,16 +331,13 @@ class StateStore:
                 has_shell_commands = bool(row["has_shell_commands"])
                 command_count = max(0, int(row["command_count"] or 0))
                 ephemeral = bool(row["ephemeral"])
-                forked_from_thread_id = (
-                    row["forked_from_thread_id"]
-                    if isinstance(row["forked_from_thread_id"], str) and row["forked_from_thread_id"]
-                    else None
-                )
+                forked_from_thread_id = _thread_uuid(row, "forked_from_thread_id")
                 job_kind = row["job_kind"] if row["job_kind"] in ("turn", "review") else "turn"
 
+                if ended_at is None:
+                    ended_at = next(t for t in (last_event_at, started_at, created_at) if t is not None)
                 if status not in TERMINAL_MESSAGES:
                     status = "interrupted"
-                    ended_at = ended_at or last_event_at or started_at or created_at
                     activity = "Worker 重启中断"
                     token_usage = None
                     if not error:
@@ -510,3 +551,7 @@ class StateStore:
             conn.close()
         except sqlite3.Error:
             pass
+        finally:
+            if self._lock_file is not None:
+                self._lock_file.close()
+                self._lock_file = None

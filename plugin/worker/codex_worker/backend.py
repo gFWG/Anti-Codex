@@ -17,7 +17,7 @@ from openai_codex.models import (
 )
 from pydantic import ValidationError
 
-from . import runtime
+from . import lifecycle, runtime
 from .token_usage import TurnUsage, ZERO_USAGE, observe_resume_usage
 
 OUTPUT_LIMIT = 65536
@@ -505,14 +505,18 @@ async def _receive_turn(job, thread, turn, usage):
                     raise TimeoutError("Codex 未响应状态查询")
     finally:
         pending = [consumer] if probe is None else [consumer, probe]
-        for task in pending:
-            task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
+        await lifecycle.cancel_tasks(*pending)
 
 
 async def _interrupt(turn):
-    with contextlib.suppress(Exception):
-        await asyncio.wait_for(turn.interrupt(), INTERRUPT_TIMEOUT)
+    task = asyncio.create_task(turn.interrupt())
+    task.add_done_callback(lifecycle._consume)
+    try:
+        await asyncio.wait({task}, timeout=INTERRUPT_TIMEOUT)
+    finally:
+        # Client teardown may be the only way to unblock the pipe writer.
+        if not task.done():
+            task.cancel()
 
 
 async def _execute(job, options):

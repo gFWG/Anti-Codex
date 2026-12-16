@@ -12,6 +12,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from . import lifecycle
+
 if TYPE_CHECKING:
     from .store import PersistedJob
 
@@ -51,7 +53,18 @@ VALID_STATUSES = (
     "interrupted",
 )
 STEER_ACK_TIMEOUT = 30
+CANCEL_WAIT_SEC = 45
+SHUTDOWN_WAIT_SEC = 15
 _UNSET = object()
+
+
+async def _wait_done(jobs, timeout):
+    try:
+        async with asyncio.timeout(timeout):
+            await asyncio.gather(*(job.done.wait() for job in jobs))
+    except TimeoutError:
+        # Only the event waiters are cancelled. The runner still owns its lock.
+        pass
 
 
 def _validate_wait_sec(wait_sec: float) -> float:
@@ -178,6 +191,11 @@ def _thread_id(value, name="thread_id"):
         raise ValueError(f"{name} must be a UUID") from None
 
 
+def _reject_network_path(text, name):
+    if os.name == "nt" and text.startswith(("\\\\", "//", "\\/", "/\\")):
+        raise ValueError(f"{name} must not be a network or device path")
+
+
 def _validate_images(images) -> tuple[str, ...]:
     if images is None:
         return ()
@@ -185,9 +203,13 @@ def _validate_images(images) -> tuple[str, ...]:
         raise ValueError("images must be a non-empty list of absolute image file paths")
     if not 1 <= len(images) <= MAX_IMAGES:
         raise ValueError(f"images must contain between 1 and {MAX_IMAGES} items")
+    paths = [_text(raw, "images item", 4096, True) for raw in images]
+    for text in paths:
+        _reject_network_path(text, "images item")
+
+    # Explicitly supplied images may live outside cwd, e.g. in a screenshots folder.
     resolved_paths: list[str] = []
-    for raw in images:
-        text = _text(raw, "images item", 4096, True)
+    for text in paths:
         path = Path(text)
         if not path.is_absolute():
             raise ValueError("images item must be an absolute path")
@@ -600,6 +622,7 @@ class Manager:
         self.preferences: dict[str, ChatSettings] = {}
         self.chat_updated_at: dict[str, float] = {}
         self.active = []
+        self.blocked_writes: set[str] = set()
         self.closed = False
         self.store = None
         if store is not None:
@@ -661,7 +684,7 @@ class Manager:
         self.queues[chat] = []
 
     def _evict(self, jobs):
-        old = min((j for j in jobs if j.done.is_set()), key=lambda j: j.ended_at, default=None)
+        old = min((j for j in jobs if j.done.is_set()), key=lambda j: j.ended_at or j.created_at, default=None)
         if old is None:
             raise ValueError("job queue is full")
         self.queues[old.chat].remove(old)
@@ -695,7 +718,7 @@ class Manager:
         ephemeral: bool = False,
         job_kind: str = "turn",
         output_schema: dict | None = None,
-        images: tuple[str, ...] = (),
+        images=None,
         review_target: dict | None = None,
     ) -> dict:
         if self.closed:
@@ -703,10 +726,14 @@ class Manager:
         asyncio.get_running_loop()
         chat = self._chat(chat)
         cwd = _text(cwd, "cwd", 4096, True)
+        _reject_network_path(cwd, "cwd")
+        images = _validate_images(images)
         cwd_path = Path(cwd)
         if not cwd_path.is_absolute() or not cwd_path.is_dir():
             raise ValueError("cwd must be an absolute existing directory")
         cwd_path = cwd_path.resolve(strict=True)
+        if sandbox == "workspace-write" and cwd_path == Path(cwd_path.anchor):
+            raise ValueError("cwd must not be a filesystem root for workspace-write")
         cwd = str(cwd_path)
         model = _text(model, "model", 200)
         effort = _text(effort, "effort", 100)
@@ -781,7 +808,6 @@ class Manager:
             raise ValueError("ephemeral must be a boolean")
         resolved_title = _text(title, "title", 200) if title is not None else prompt.strip().splitlines()[0][:100]
         validated_schema = _validate_output_schema(output_schema)
-        validated_images = _validate_images(images)
         return self._enqueue(
             chat,
             prompt=prompt,
@@ -796,7 +822,7 @@ class Manager:
             ephemeral=ephemeral,
             job_kind="turn",
             output_schema=validated_schema,
-            images=validated_images,
+            images=images,
         )
 
     async def submit_and_wait(
@@ -1020,6 +1046,8 @@ class Manager:
                 continue
             # Older blocked writers go first across chats; readers may pass them.
             blocked = any(job.conflicts_with(other) for other in blockers)
+            if job.sandbox == "workspace-write":
+                blocked |= any(_overlap(job.path_key, path) for path in self.blocked_writes)
             blockers.append(job)
             if blocked:
                 continue
@@ -1042,6 +1070,8 @@ class Manager:
             job.task.cancel()
 
     async def _run(self, job):
+        failure = asyncio.Event()
+        token = lifecycle.cleanup_failed.set(failure)
         job.entered = True
         job.started_at = time.time()
         timer = None
@@ -1067,10 +1097,18 @@ class Manager:
             pending = job.pending_steer
             if pending is not None:
                 # The runner has closed the SDK client before releasing its slot.
-                pending.cancel()
-                await asyncio.gather(pending, return_exceptions=True)
+                # steer() also clears its reference in the acknowledgement callback.
+                job.pending_steer = None
+                await lifecycle.cancel_tasks(pending)
             if job.status == "timed_out":
                 job.error = "Job timed out"
+            lifecycle.cleanup_failed.reset(token)
+            if failure.is_set():
+                job.status = "failed"
+                job.error = "Codex process tree cleanup could not be confirmed."
+                if job.sandbox == "workspace-write":
+                    self.blocked_writes.add(job.path_key)
+                    job.error += " Overlapping writes blocked for this worker session."
             self.active.remove(job)
             job.finish()
             self.chat_updated_at[job.chat] = time.time()
@@ -1200,7 +1238,10 @@ class Manager:
         job = self.get_job(chat, job_id)
         already_terminal = job.done.is_set() or job.status in TERMINAL_MESSAGES
         self._request_cancel(job, "cancelled")
-        await asyncio.shield(job.done.wait())
+        await _wait_done([job], CANCEL_WAIT_SEC)
+        if not job.done.is_set():
+            return job.summary() | {"cancelled": False, "cancel_pending": True,
+                                    "already_terminal": already_terminal}
         return job.summary() | {"cancelled": job.status == "cancelled", "already_terminal": already_terminal}
 
     async def cancel_many(self, chat, job_ids) -> dict:
@@ -1227,7 +1268,10 @@ class Manager:
         if cancelled_queued:
             self._schedule()
         if to_cancel:
-            await asyncio.gather(*(asyncio.shield(job.done.wait()) for job in to_cancel))
+            await _wait_done(to_cancel, CANCEL_WAIT_SEC)
+
+        pending = [j.summary() for j in to_cancel if not j.done.is_set()]
+        targets = [j for j in targets if j.done.is_set() or j.id in already_terminal_ids]
 
         cancelled = [
             j.summary()
@@ -1239,7 +1283,7 @@ class Manager:
             for j in targets
             if j.id in already_terminal_ids or j.status != "cancelled"
         ]
-        return {"cancelled": cancelled, "already_terminal": already_terminal}
+        return {"cancelled": cancelled, "already_terminal": already_terminal, "pending": pending}
 
     async def steer(self, chat, job_id, instruction):
         job = self.get_job(chat, job_id)
@@ -1275,6 +1319,7 @@ class Manager:
         jobs = [job for entries in self.queues.values() for job in entries if not job.done.is_set()]
         for job in jobs:
             self._request_cancel(job, "cancelled")
-        await asyncio.shield(asyncio.gather(*(job.done.wait() for job in jobs)))
+        await _wait_done(jobs, SHUTDOWN_WAIT_SEC)
         if self.store is not None:
             self.store.close()
+            self.store = None

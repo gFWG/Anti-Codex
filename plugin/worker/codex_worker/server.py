@@ -590,8 +590,11 @@ async def codex_cancel(
     ] = None,
 ) -> dict:
     """Remove queued job(s) or interrupt running job(s) in this conversation.
-    Specify exactly one of job_id (idempotent for terminal jobs; returns summary with cancelled and
-    already_terminal booleans) or job_ids (cancels concurrently and returns {"cancelled": [...], "already_terminal": [...]})."""
+    Specify exactly one of job_id or job_ids. Wait up to 45 seconds for cleanup.
+    job_id returns a summary with cancelled and already_terminal booleans. If cleanup
+    is still running, cancelled is false and cancel_pending is true.
+    job_ids returns cancelled, already_terminal and pending lists of job summaries.
+    Pending jobs retain their workspace locks until cleanup finishes."""
     chat = optional_chat_id(ctx)
     if chat is None:
         return missing_conversation_result()
