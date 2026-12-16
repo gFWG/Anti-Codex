@@ -13,18 +13,21 @@ from codex_worker.jobs import Manager
 
 async def test_chat_defaults_apply_only_to_new_tasks_and_keep_explicit_overrides(tmp_path):
     manager = Manager(AsyncMock())
-    original = {"model": None, "effort": None, "limit": 2, "default_timeout_sec": 86400}
+    original = {"model": None, "effort": None, "concurrency": 2, "default_timeout_sec": 86400}
     assert manager.settings("A") == original
     assert not manager.queues
-    assert manager.configure("A", model="Custom-Model", effort="xhigh", limit=1, default_timeout_sec=120) == {
-        "model": "Custom-Model", "effort": "xhigh", "limit": 1, "default_timeout_sec": 120,
+    assert manager.configure("A", model="Custom-Model", effort="xhigh", concurrency=1, default_timeout_sec=120) == {
+        "model": "Custom-Model", "effort": "xhigh", "concurrency": 1, "default_timeout_sec": 120,
     }
     assert manager.settings("B") == original
-    assert manager.list("A", limit=2) == {"limit": 2, "jobs": []}
+    assert manager.configure("A", concurrency=2) == {
+        "model": "Custom-Model", "effort": "xhigh", "concurrency": 2, "default_timeout_sec": 120,
+    }
+    assert manager.list("A") == {"concurrency": 2, "jobs": []}
     with pytest.raises(ValueError):
-        manager.configure("A", model="another-model", effort="low", limit=0)
+        manager.configure("A", model="another-model", effort="low", concurrency=0)
     assert manager.settings("A") == {
-        "model": "Custom-Model", "effort": "xhigh", "limit": 2, "default_timeout_sec": 120,
+        "model": "Custom-Model", "effort": "xhigh", "concurrency": 2, "default_timeout_sec": 120,
     }
 
     cases = [
@@ -40,11 +43,11 @@ async def test_chat_defaults_apply_only_to_new_tasks_and_keep_explicit_overrides
             job = manager.submit(chat, prompt="Test", cwd=str(tmp_path), **args)
             assert (job["model"], job["effort"], manager.get_job(chat, job["id"]).timeout_sec) == expected
         assert any(job.status == "queued" for job in manager.queues["A"])
-        assert manager.configure("A", model=None, effort=None, limit=2)["default_timeout_sec"] == 120
-        for invalid in (0, 86401, True, 10.5):
+        assert manager.configure("A", model=None, effort=None, concurrency=2)["default_timeout_sec"] == 120
+        for invalid in (0, 86401, True, 10.5, None):
             with pytest.raises(ValueError, match="default_timeout_sec"):
-                manager.configure("A", model=None, effort=None, limit=2, default_timeout_sec=invalid)
-        manager.configure("A", model=None, effort=None, limit=2, default_timeout_sec=86400)
+                manager.configure("A", model=None, effort=None, concurrency=2, default_timeout_sec=invalid)
+        manager.configure("A", model=None, effort=None, concurrency=2, default_timeout_sec=86400)
         assert manager.settings("A") == original
         assert [job.timeout_sec for job in manager.queues["A"]] == [120, 1, 120, 120, 120]
         new = manager.submit("A", prompt="After saving", cwd=str(tmp_path))
@@ -52,6 +55,13 @@ async def test_chat_defaults_apply_only_to_new_tasks_and_keep_explicit_overrides
         assert (manager.list("A")["jobs"][0]["model"], manager.list("A")["jobs"][0]["effort"]) == (
             "Custom-Model", "xhigh",
         )
+        # Partial configure keeps untouched settings intact.
+        assert manager.configure("A", effort="persistent") == {
+            "model": None, "effort": "persistent", "concurrency": 2, "default_timeout_sec": 86400,
+        }
+        assert manager.configure("A", concurrency=5) == {
+            "model": None, "effort": "persistent", "concurrency": 5, "default_timeout_sec": 86400,
+        }
     finally:
         await manager.shutdown()
 

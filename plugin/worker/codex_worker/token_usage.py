@@ -26,13 +26,14 @@ def _counts(payload: ThreadTokenUsageUpdatedNotification) -> TokenCounts | None:
 
 @dataclass
 class ResumeUsage:
+    thread_id: str | None = None
     turn_id: str | None = None
     counts: TokenCounts | None = None
 
 
 @contextmanager
-def observe_resume_usage(codex, thread_id: str):
-    """Capture an optional pre-turn replay without delaying the resume."""
+def observe_resume_usage(codex, thread_id: str | None):
+    """Capture an optional pre-turn replay without delaying the resume or fork."""
     snapshot = ResumeUsage()
     # The pinned SDK discards events for prior Turn IDs without subscribers.
     # A resume replay carries such an ID, so a new Turn handle cannot see it.
@@ -51,9 +52,12 @@ def observe_resume_usage(codex, thread_id: str):
 
     def route(notification):
         payload = getattr(notification, "payload", None)
-        if isinstance(payload, ThreadTokenUsageUpdatedNotification) and payload.thread_id == thread_id:
+        if isinstance(payload, ThreadTokenUsageUpdatedNotification) and (
+            thread_id is None or payload.thread_id == thread_id
+        ):
             with lock:
                 if observing:
+                    snapshot.thread_id = payload.thread_id
                     snapshot.turn_id = payload.turn_id
                     snapshot.counts = _counts(payload)
         forward(notification)

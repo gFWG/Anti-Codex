@@ -22,11 +22,11 @@ async def test_slots_fifo_and_independent_chats(tmp_path):
     await asyncio.sleep(0)
     assert [x["status"] for x in m.list("a")["jobs"]] == ["running", "running", "queued"]
     assert (await m.result("b", other["id"]))["status"] == "running"
-    m.list("a", 1)
+    m.configure("a", concurrency=1)
     gates[jobs[0]["id"]].set()
     await asyncio.sleep(0)
     assert (await m.result("a", jobs[2]["id"]))["status"] == "queued"
-    m.list("a", 2)
+    m.configure("a", concurrency=2)
     await asyncio.sleep(0)
     assert (await m.result("a", jobs[2]["id"]))["status"] == "running"
     await m.shutdown()
@@ -41,14 +41,14 @@ async def test_eight_slots_and_lowering_concurrency_keep_running_jobs(tmp_path):
 
     manager = Manager(runner)
     try:
-        assert manager.list("chat", limit=8)["limit"] == 8
+        assert manager.configure("chat", concurrency=8)["concurrency"] == 8
         jobs = [manager.submit("chat", prompt=str(index), title=f"Task {index}", cwd=str(tmp_path)) for index in range(9)]
         await asyncio.sleep(0)
         assert [job["status"] for job in manager.list("chat")["jobs"]] == ["running"] * 8 + ["queued"]
         for invalid in (0, 9, True, 2.5):
             with pytest.raises(ValueError, match="integer from 1 to 8"):
-                manager.list("chat", limit=invalid)
-        manager.configure("chat", model=None, effort=None, limit=1)
+                manager.configure("chat", concurrency=invalid)
+        manager.configure("chat", model=None, effort=None, concurrency=1)
         assert len(manager.active) == 8
         gates["0"].set()
         assert (await manager.result("chat", jobs[0]["id"], 1))["status"] == "completed"
@@ -115,7 +115,7 @@ async def test_cancel_startup_exception_and_validation(tmp_path):
     with pytest.raises(ValueError):
         m.submit("a", prompt="x", cwd="relative")
     with pytest.raises(ValueError):
-        m.list("a", 9)
+        m.configure("a", concurrency=9)
     await m.shutdown()
 
 
@@ -213,7 +213,7 @@ async def test_caps_eviction_and_file_deduplication(tmp_path):
     with pytest.raises(ValueError):
         await m.result("a", first["id"])
     for index in range(MAX_CHATS + 10):
-        m.list(f"chat-{index}", 2)
+        m.configure(f"chat-{index}", concurrency=2)
     assert len(m.queues) <= MAX_CHATS and len(m.preferences) <= MAX_CHATS
     await m.shutdown()
 
@@ -261,7 +261,7 @@ async def test_long_job_deadline_and_health_snapshot(tmp_path, monkeypatch):
         await gate.wait()
 
     manager = Manager(runner)
-    manager.list("chat", limit=1)
+    manager.configure("chat", concurrency=1)
     try:
         first = manager.submit("chat", prompt="slow", cwd=str(tmp_path))
         second = manager.submit("chat", prompt="queued", cwd=str(tmp_path), timeout_sec=1)
@@ -359,3 +359,299 @@ async def test_symlink_cwd_resolved_before_runner(tmp_path):
     await m.result("a", job["id"], 1)
     assert seen == [str(target.resolve())]
     await m.shutdown()
+
+
+async def test_job_diff_stats_commands_and_non_completed_token_cleanup(tmp_path):
+    from codex_worker.jobs import MAX_COMMANDS
+
+    gate = asyncio.Event()
+
+    async def runner(job):
+        job.status = "running"
+        job.token_usage = {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
+        job.changed(str(tmp_path / "src/app.py"), "update")
+        job.set_turn_diff(
+            "diff --git a/src/app.py b/src/app.py\n"
+            "--- a/src/app.py\n"
+            "+++ b/src/app.py\n"
+            "@@ -1,2 +1,3 @@\n"
+            " keep\n"
+            "-old\n"
+            "+new1\n"
+            "+new2\n"
+        )
+        for i in range(MAX_COMMANDS + 3):
+            job.record_command(f"cmd-{i}", command=f"echo {i}", status="inProgress")
+            job.record_command(f"cmd-{i}", command=f"echo {i}", status="completed", exit_code=0, duration_ms=12)
+        await gate.wait()
+
+    m = Manager(runner)
+    job = m.submit("a", prompt="diff", cwd=str(tmp_path), sandbox="workspace-write")
+    await asyncio.sleep(0)
+    listed = m.list("a")["jobs"][0]
+    assert listed["token_usage"] == {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
+    gate.set()
+    detail = await m.result("a", job["id"], 1, include_diff=True, include_commands=True)
+    assert detail["files"] == [{"path": str(tmp_path / "src/app.py"), "kind": "update", "added": 2, "removed": 1}]
+    assert detail["has_diff"] is True and detail["diff_truncated"] is False
+    assert detail["has_shell_commands"] is True and detail["command_count"] == MAX_COMMANDS + 3
+    assert len(detail["commands"]) == MAX_COMMANDS and detail["commands_omitted"] == 3
+    assert detail["commands"][0]["command"] == "echo 3"
+    assert detail["commands"][-1]["status"] == "completed"
+
+    # Cancelled/failed jobs expose live token_usage while running and clear it on finish.
+    cancel_gate = asyncio.Event()
+
+    async def cancel_runner(j):
+        j.status = "running"
+        j.token_usage = {"input_tokens": 50, "output_tokens": 10, "total_tokens": 60}
+        cancel_gate.set()
+        await asyncio.Event().wait()
+
+    m2 = Manager(cancel_runner)
+    cjob = m2.submit("a", prompt="run", cwd=str(tmp_path))
+    await cancel_gate.wait()
+    assert (await m2.result("a", cjob["id"]))["token_usage"] == {
+        "input_tokens": 50, "output_tokens": 10, "total_tokens": 60,
+    }
+    await m2.cancel("a", cjob["id"])
+    assert (await m2.result("a", cjob["id"]))["token_usage"] is None
+    await m.shutdown()
+    await m2.shutdown()
+
+
+async def test_submit_and_wait_and_last_activity_age(tmp_path):
+    gate = asyncio.Event()
+
+    async def runner(job):
+        job.status = "running"
+        job.last_native_event_at = job.started_at
+        if job.prompt == "quick":
+            job.output = "fast-done"
+            return
+        await gate.wait()
+        job.output = "slow-done"
+
+    m = Manager(runner)
+    m.configure("a", concurrency=4)
+    try:
+        # Invalid wait_sec is rejected before queueing any job.
+        for bad in (-1, 121, True):
+            with pytest.raises(ValueError, match="wait_sec"):
+                await m.submit_and_wait("a", prompt="bad", cwd=str(tmp_path), wait_sec=bad)
+        assert m.list("a")["jobs"] == []
+
+        # wait_sec=0 returns summary immediately.
+        immediate = await m.submit_and_wait("a", prompt="quick", cwd=str(tmp_path), wait_sec=0)
+        assert "output" not in immediate
+        assert (await m.result("a", immediate["id"], 1))["output"] == "fast-done"
+
+        # wait_sec>0 returns full detail synchronously when finished in time.
+        synced = await m.submit_and_wait("a", prompt="quick", cwd=str(tmp_path), wait_sec=2)
+        assert synced["status"] == "completed"
+        assert synced["output"] == "fast-done"
+        assert synced["last_activity_age_sec"] is None
+
+        # wait_sec>0 returns running detail on timeout without cancelling job.
+        slow = await m.submit_and_wait("a", prompt="slow", cwd=str(tmp_path), wait_sec=0.05)
+        assert slow["status"] == "running"
+        assert isinstance(slow["last_activity_age_sec"], float)
+
+        # Cancelling the waiter does not cancel the underlying job.
+        waiter = asyncio.create_task(m.result("a", slow["id"], wait_sec=120))
+        await asyncio.sleep(0.02)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        assert m.get_job("a", slow["id"]).status == "running"
+
+        with pytest.raises(ValueError, match="wait_sec"):
+            await m.result("a", slow["id"], wait_sec=121)
+
+        gate.set()
+        done = await m.result("a", slow["id"], wait_sec=2)
+        assert done["status"] == "completed"
+        assert done["output"] == "slow-done"
+        assert done["last_activity_age_sec"] is None
+    finally:
+        await m.shutdown()
+
+
+async def test_result_many_first_completed_budget_and_cancellation(tmp_path):
+    from codex_worker.jobs import WAIT_ANY_OUTPUT_BYTES
+
+    gates = {}
+
+    async def runner(job):
+        job.status = "running"
+        gates[job.prompt] = asyncio.Event()
+        await gates[job.prompt].wait()
+        if job.prompt == "fail":
+            raise RuntimeError("boom")
+        job.output = "x" * (160 * 1024) if job.prompt.startswith("big") else f"out:{job.prompt}"
+
+    m = Manager(runner)
+    m.configure("a", concurrency=5)
+    try:
+        j1 = m.submit("a", prompt="slow1", cwd=str(tmp_path))
+        j2 = m.submit("a", prompt="fail", cwd=str(tmp_path))
+        j3 = m.submit("a", prompt="big1", cwd=str(tmp_path))
+        j4 = m.submit("a", prompt="big2", cwd=str(tmp_path))
+        j5 = m.submit("a", prompt="big3", cwd=str(tmp_path))
+        await asyncio.sleep(0)
+
+        # Reject invalid arguments before waiting.
+        for bad_ids in ([], "not-a-list", ["unknown"]):
+            with pytest.raises(ValueError):
+                await m.result_many("a", bad_ids)
+        with pytest.raises(ValueError, match="single job_id"):
+            await m.result_many("a", [j1["id"]], include_diff=True)
+        with pytest.raises(ValueError, match="single job_id"):
+            await m.result_many("a", [j1["id"]], include_commands=True)
+        with pytest.raises(ValueError, match="job not found"):
+            await m.result_many("other", [j1["id"]])
+
+        # Timeout returns empty ready and all pending.
+        timed = await m.result_many("a", [j1["id"], j2["id"], j1["id"]], wait_sec=0.02)
+        assert timed["timed_out"] is True
+        assert timed["ready"] == []
+        assert [item["id"] for item in timed["pending"]] == [j1["id"], j2["id"]]
+
+        # FIRST_COMPLETED returns as soon as any job terminates (including failure).
+        task = asyncio.create_task(m.result_many("a", [j1["id"], j2["id"]], wait_sec=5))
+        await asyncio.sleep(0.02)
+        gates["fail"].set()
+        first = await task
+        assert first["timed_out"] is False
+        assert [item["id"] for item in first["ready"]] == [j2["id"]]
+        assert first["ready"][0]["status"] == "failed"
+        assert [item["id"] for item in first["pending"]] == [j1["id"]]
+
+        # If any watched job is already terminal, returns immediately even with wait_sec=120.
+        immediate = await m.result_many("a", [j1["id"], j2["id"]], wait_sec=120)
+        assert [item["id"] for item in immediate["ready"]] == [j2["id"]]
+
+        # Cancelling caller waiter never cancels watched jobs.
+        waiter = asyncio.create_task(m.result_many("a", [j1["id"], j3["id"]], wait_sec=120))
+        await asyncio.sleep(0.02)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        assert m.get_job("a", j1["id"]).status == "running"
+
+        # Aggregate 256 KiB output budget caps combined outputs across ready jobs.
+        gates["big1"].set()
+        gates["big2"].set()
+        gates["big3"].set()
+        gates["slow1"].set()
+        await asyncio.gather(
+            m.result("a", j3["id"], 1),
+            m.result("a", j4["id"], 1),
+            m.result("a", j5["id"], 1),
+            m.result("a", j1["id"], 1),
+        )
+        batched = await m.result_many("a", [j1["id"], j3["id"], j4["id"], j5["id"]], wait_sec=0)
+        assert batched["timed_out"] is False
+        assert batched["pending"] == []
+        total_output_bytes = sum(len(item["output"].encode("utf-8")) for item in batched["ready"])
+        assert total_output_bytes <= WAIT_ANY_OUTPUT_BYTES
+        by_id = {item["id"]: item for item in batched["ready"]}
+        assert by_id[j1["id"]]["output"] == "out:slow1"
+        assert "output_truncated" not in by_id[j1["id"]]
+        assert by_id[j3["id"]]["output_truncated"] is True
+        assert by_id[j4["id"]]["output_truncated"] is True
+        assert by_id[j5["id"]]["output_truncated"] is True
+    finally:
+        await m.shutdown()
+
+
+async def test_p3_fork_ephemeral_validation_and_review_conflicts(tmp_path):
+    from types import SimpleNamespace
+
+    gates = {}
+    src_tid = "11111111-1111-4111-8111-111111111111"
+    eph_tid = "22222222-2222-4222-8222-222222222222"
+
+    async def runner(job):
+        job.status = "running"
+        job.turn = SimpleNamespace(steer=None)
+        if job.prompt == "ephemeral-src":
+            job.thread_id = eph_tid
+        if job.prompt.startswith("wait"):
+            gates[job.id] = asyncio.Event()
+            await gates[job.id].wait()
+
+    m = Manager(runner)
+    m.configure("a", concurrency=4)
+    try:
+        # 1. Two read-only forks from the same fork_thread_id run in parallel.
+        f1 = m.submit("a", prompt="wait-f1", cwd=str(tmp_path), fork_thread_id=src_tid)
+        f2 = m.submit("a", prompt="wait-f2", cwd=str(tmp_path), fork_thread_id=src_tid, ephemeral=True)
+        await asyncio.sleep(0)
+        assert m.get_job("a", f1["id"]).status == "running"
+        assert m.get_job("a", f2["id"]).status == "running"
+        gates[f1["id"]].set()
+        gates[f2["id"]].set()
+        await asyncio.gather(m.result("a", f1["id"], 1), m.result("a", f2["id"], 1))
+
+        # 2. Fork conflicts with an active job running on the source thread_id.
+        src_job = m.submit("a", prompt="wait-src", cwd=str(tmp_path), thread_id=src_tid)
+        await asyncio.sleep(0)
+        blocked_fork = m.submit("a", prompt="wait-fork", cwd=str(tmp_path), fork_thread_id=src_tid)
+        await asyncio.sleep(0)
+        assert m.get_job("a", src_job["id"]).status == "running"
+        assert m.get_job("a", blocked_fork["id"]).status == "queued"
+        gates[src_job["id"]].set()
+        await m.result("a", src_job["id"], 1)
+        await asyncio.sleep(0)
+        assert m.get_job("a", blocked_fork["id"]).status == "running"
+        gates[blocked_fork["id"]].set()
+        await m.result("a", blocked_fork["id"], 1)
+
+        # 3. Ephemeral threads cannot be resumed or forked; cross-chat isolation applies to fork_thread_id.
+        eph_job = m.submit("a", prompt="ephemeral-src", cwd=str(tmp_path), ephemeral=True)
+        await m.result("a", eph_job["id"], 1)
+        with pytest.raises(ValueError, match="ephemeral"):
+            m.submit("a", prompt="resume-eph", cwd=str(tmp_path), thread_id=eph_tid)
+        with pytest.raises(ValueError, match="ephemeral"):
+            m.submit("a", prompt="fork-eph", cwd=str(tmp_path), fork_thread_id=eph_tid)
+        with pytest.raises(ValueError, match="another chat"):
+            m.submit("b", prompt="hijack-fork", cwd=str(tmp_path), fork_thread_id=src_tid)
+
+        # 4. Mutual exclusions and validation for images / output_schema / review targets.
+        with pytest.raises(ValueError, match="both thread_id and fork_thread_id"):
+            m.submit("a", prompt="bad", cwd=str(tmp_path), thread_id=src_tid, fork_thread_id=src_tid)
+        with pytest.raises(ValueError, match="ephemeral"):
+            m.submit("a", prompt="bad", cwd=str(tmp_path), thread_id=src_tid, ephemeral=True)
+
+        bad_ext = tmp_path / "doc.txt"
+        bad_ext.write_text("hi", encoding="utf-8")
+        empty_img = tmp_path / "empty.png"
+        empty_img.write_bytes(b"")
+        good_img = tmp_path / "ok.png"
+        good_img.write_bytes(b"\x89PNG\r\n\x1a\n")
+        for bad_images in ([], "not-list", ["relative.png"], [str(tmp_path / "missing.png")], [str(bad_ext)], [str(empty_img)], [str(good_img)] * 9):
+            with pytest.raises(ValueError):
+                m.submit("a", prompt="img", cwd=str(tmp_path), images=bad_images)
+        for bad_schema in (["not-dict"], {"bad": float("nan")}, {"k": "x" * 70000}):
+            with pytest.raises(ValueError):
+                m.submit("a", prompt="schema", cwd=str(tmp_path), output_schema=bad_schema)
+
+        with pytest.raises(ValueError, match="branch"):
+            m.submit_review("a", cwd=str(tmp_path), target_type="base_branch")
+        with pytest.raises(ValueError, match="uncommitted_changes"):
+            m.submit_review("a", cwd=str(tmp_path), target_type="uncommitted_changes", branch="main")
+        with pytest.raises(ValueError, match="ephemeral"):
+            m.submit_review("a", cwd=str(tmp_path), thread_id=src_tid, ephemeral=True)
+
+        # 5. Native review jobs reject codex_steer.
+        rev = m.submit_review("a", cwd=str(tmp_path), title="wait-rev", target_type="custom", instructions="check")
+        # Wait until running or submit with prompt="wait" directly via _enqueue? Notice submit_review sets prompt=default_title.
+        rev2 = m.submit_review("a", cwd=str(tmp_path), target_type="custom", instructions="wait-rev")
+        await asyncio.sleep(0)
+        with pytest.raises(ValueError, match="do not support steering"):
+            await m.steer("a", rev2["id"], "more")
+        gates[rev2["id"]].set()
+        await m.result("a", rev2["id"], 1)
+    finally:
+        await m.shutdown()

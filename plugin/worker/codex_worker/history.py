@@ -5,6 +5,8 @@ import asyncio
 from collections import OrderedDict
 from dataclasses import dataclass
 import json
+import os
+from pathlib import Path
 import secrets
 import sys
 from typing import TYPE_CHECKING
@@ -30,6 +32,7 @@ _EXPIRED = "历史游标已失效，请重新加载历史。"
 _SEEKING = "正在定位此任务在会话中的轮次。"
 _UNAVAILABLE = "Codex 暂无此任务的可读历史。"
 _READ_FAILED = "读取 Codex 历史失败，请重试。"
+_EPHEMERAL_NOTICE = "临时会话（ephemeral）不写入 Codex 历史，仅展示本次内存记录。"
 
 
 class HistoryCursorExpired(ValueError):
@@ -116,14 +119,28 @@ def _native_messages(turn: Turn) -> list[_Message]:
     for wrapped in turn.items:
         item = wrapped.root
         if item.type == "userMessage":
-            content = [part.root for part in item.content]
-            body = "\n".join(part.text for part in content if part.type == "text")
+            parts = []
+            for raw in item.content:
+                part = raw.root
+                if part.type == "text" and part.text:
+                    parts.append(part.text)
+                elif part.type == "localImage" and part.path:
+                    parts.append(f"[图片: {Path(part.path).name or part.path}]")
+                elif part.type == "image":
+                    parts.append("[图片]")
+            body = "\n".join(parts)
             if body:
                 messages[item.id] = _Message(item.id, "user", body)
         elif item.type == "agentMessage" and item.text:
             phase = getattr(item.phase, "value", item.phase)
             if phase in (None, "final_answer"):
                 messages[item.id] = _Message(item.id, "assistant", item.text)
+        elif item.type == "enteredReviewMode":
+            review = getattr(item, "review", "")
+            label = f"[代码审查] {review}" if review else "[代码审查]"
+            messages[item.id] = _Message(item.id, "user", label)
+        elif item.type == "exitedReviewMode" and getattr(item, "review", ""):
+            messages[item.id] = _Message(item.id, "assistant", item.review)
     return list(messages.values())
 
 
@@ -133,9 +150,10 @@ def _display_turn(turn: Turn | None, job: Job) -> _Turn:
     messages = _native_messages(turn) if turn is not None else []
     if not any(item.role == "user" for item in messages):
         original = job.initial_prompt if current else ""
+        missing_text = "重启前未保存提示词原文" if (current and getattr(job, "restored", False)) else "原文不可用"
         messages.insert(0, _Message(
             f"{turn_id}:input-unavailable" if not current else f"job:{job.id}:input",
-            "user", original or "原文不可用", fallback=True,
+            "user", original or missing_text, fallback=True,
         ))
     if current and job.output and not any(item.role == "assistant" for item in messages):
         messages.append(_Message(f"job:{job.id}:output", "assistant", job.output, fallback=True))
@@ -211,7 +229,8 @@ def _legacy_page(snapshot, job: Job, page: _Page) -> tuple[list[Turn], _Page | N
 
 
 async def _read_page(job: Job, page: _Page) -> tuple[list[Turn], _Page | None, bool]:
-    client = AsyncCodexClient(runtime.config(job.cwd))
+    cwd = job.cwd if Path(job.cwd).is_dir() else (os.environ.get("PLUGIN_DATA") or ".")
+    client = AsyncCodexClient(runtime.config(cwd))
     async with runtime.owned_client(client, entry_timeout=_READ_TIMEOUT) as reader:
         await reader.initialize()
         if not page.legacy:
@@ -255,6 +274,8 @@ async def read_history(owner_chat: str, job: Job, cursor: str | None = None) -> 
         return _pack(scope, position)
     if not job.thread_id or not job.turn_id:
         return _pack(scope, _Buffer((_display_turn(None, job),), None))
+    if getattr(job, "ephemeral", False):
+        return _pack(scope, _Buffer((_display_turn(None, job),), None), _EPHEMERAL_NOTICE)
 
     try:
         async with asyncio.timeout(_READ_TIMEOUT), _readers:

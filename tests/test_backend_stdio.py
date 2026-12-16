@@ -45,23 +45,59 @@ def serve(scenario, work):
             continue
         if method == "initialize":
             result = {"userAgent": "stdio-test/0.175.0"}
-        elif method in ("thread/start", "thread/resume"):
+        elif method in ("thread/start", "thread/resume", "thread/fork"):
+            if method == "thread/fork":
+                thread["ephemeral"] = bool(request["params"].get("ephemeral", False))
             result = {
-                "thread": thread, "model": "test", "modelProvider": "test", "cwd": str(work),
+                "thread": thread, "model": "test-model", "modelProvider": "test", "cwd": str(work),
+                "reasoningEffort": "persistent",
                 "approvalPolicy": "never", "approvalsReviewer": "user", "sandbox": {"type": "readOnly"},
             }
             if method == "thread/resume" and scenario == "resume-usage":
                 notifications = [usage_event(THREAD_ID, PREVIOUS_TURN_ID, 100, 20)]
             elif method == "thread/resume" and scenario == "resume-no-baseline":
                 notifications = [usage_event("different-thread", PREVIOUS_TURN_ID, 100, 20)]
+            elif method == "thread/fork" and scenario == "fork-usage":
+                notifications = [usage_event(THREAD_ID, PREVIOUS_TURN_ID, 100, 20)]
+        elif method == "review/start":
+            result = {"reviewThreadId": THREAD_ID, "turn": turn}
+            if scenario == "review-ok":
+                notifications = [
+                    {
+                        "method": "item/started",
+                        "params": {
+                            "threadId": THREAD_ID,
+                            "turnId": TURN_ID,
+                            "startedAtMs": 1,
+                            "item": {"id": "rev1", "type": "enteredReviewMode", "review": "uncommitted"},
+                        },
+                    },
+                    {
+                        "method": "item/completed",
+                        "params": {
+                            "threadId": THREAD_ID,
+                            "turnId": TURN_ID,
+                            "completedAtMs": 2,
+                            "item": {"id": "rev2", "type": "exitedReviewMode", "review": "STDIO-REVIEW-OK"},
+                        },
+                    },
+                    {
+                        "method": "turn/completed",
+                        "params": {"threadId": THREAD_ID, "turn": {**turn, "status": "completed"}},
+                    },
+                ]
         elif method == "turn/start":
             if scenario == "lost-ack":
                 return
             if scenario == "silent-start":
                 continue
             result = {"turn": turn}
-            if scenario in {"fresh-usage", "recorded", "resume-usage", "resume-no-baseline"}:
-                base_input, base_output = (100, 20) if scenario.startswith("resume-") else (0, 0)
+            if scenario == "ephemeral-drop":
+                sys.stdout.write(json.dumps({"id": request["id"], "result": result}) + "\n")
+                sys.stdout.flush()
+                return
+            if scenario in {"fresh-usage", "recorded", "resume-usage", "resume-no-baseline", "fork-usage"}:
+                base_input, base_output = (100, 20) if scenario.startswith(("resume-", "fork-")) else (0, 0)
                 notifications = [
                     usage_event(THREAD_ID, TURN_ID, base_input + 20, base_output + 4),
                     usage_event(THREAD_ID, TURN_ID, base_input + 30, base_output + 8),
@@ -77,11 +113,22 @@ def serve(scenario, work):
             if request["params"].get("includeTurns"):
                 # An older runtime may label incomplete reconstructed history as completed.
                 item = {"id": "final", "type": "agentMessage", "phase": "final_answer", "text": "restored"}
-                turn.update(status="completed", items=[item])
-                if scenario in {"recorded", "malformed"}:
+                if scenario == "review-recorded":
+                    item = {"id": "rev2", "type": "exitedReviewMode", "review": "REVIEW-RECOVERED"}
+                fchange = {
+                    "id": "fc1", "type": "fileChange", "status": "completed",
+                    "changes": [{"path": "note.txt", "kind": {"type": "update"}, "diff": "@@ -1 +1 @@\n-a\n+b\n"}],
+                }
+                cmd = {
+                    "id": "cmd1", "type": "commandExecution", "status": "completed",
+                    "command": "pytest -q", "commandActions": [], "cwd": str(work),
+                    "exitCode": 0, "durationMs": 42,
+                }
+                turn.update(status="completed", items=[fchange, cmd, item])
+                if scenario in {"recorded", "malformed", "review-recorded"}:
                     turn["completedAt"] = 2
                 thread.update(status={"type": "idle"}, turns=[turn])
-            elif scenario in {"recorded", "incomplete"}:
+            elif scenario in {"recorded", "incomplete", "review-recorded"}:
                 return  # Drop the running session while its first probe is in flight.
             elif scenario == "unresponsive":
                 continue
@@ -162,12 +209,16 @@ async def test_transport_recovery_never_repeats_a_turn(worker, tmp_path, scenari
         assert len(children) == 1 and children[0].poll() is None
         await asyncio.wait_for(manager.cancel("chat", job["id"]), 5)
 
-    detail = await manager.result("chat", job["id"], wait_sec=5)
+    detail = await manager.result("chat", job["id"], wait_sec=5, include_diff=True, include_commands=True)
     assert detail["status"] == expected, detail
     assert detail["thread_id"] == THREAD_ID
+    assert detail["model"] == "test-model"
+    assert detail["effort"] == "persistent"
     assert detail["turn_id"] == (None if scenario in {"lost-ack", "silent-start"} else TURN_ID)
     if expected == "completed":
         assert detail["output"] == "restored"
+        assert "+b" in detail["diff"]
+        assert detail["commands"][0]["command"] == "pytest -q"
     assert detail["token_usage"] is None
     calls = (tmp_path / "requests.txt").read_text(encoding="utf-8").splitlines()
     assert calls.count("turn/start") == 1
@@ -234,3 +285,51 @@ async def test_reader_failure_recovers_and_releases_a_late_control_rpc(worker, t
         client._client._sync._router.fail_all(TransportClosedError("test teardown"))
         if late_steer is not None:
             await asyncio.gather(late_steer, return_exceptions=True)
+
+
+@pytest.mark.parametrize("scenario", ["fork-usage"])
+async def test_stdio_fork_consumes_replay_and_completes(worker, tmp_path, scenario):
+    manager, children = worker
+    source_thread = "44444444-4444-4444-8444-444444444444"
+    job = manager.submit("chat", cwd=str(tmp_path), prompt="fork check", fork_thread_id=source_thread)
+    detail = await manager.result("chat", job["id"], wait_sec=5)
+    assert detail["status"] == "completed", detail
+    assert detail["thread_id"] == THREAD_ID
+    assert detail["forked_from_thread_id"] == source_thread
+    assert detail["token_usage"] == {"input_tokens": 30, "output_tokens": 8, "total_tokens": 38}
+    calls = (tmp_path / "requests.txt").read_text(encoding="utf-8").splitlines()
+    assert calls.count("thread/fork") == 1
+    assert calls.count("turn/start") == 1
+    assert len(children) == 1 and children[0].poll() is not None
+
+
+@pytest.mark.parametrize("scenario", ["ephemeral-drop"])
+async def test_stdio_ephemeral_disconnect_skips_thread_read(worker, tmp_path, scenario):
+    manager, children = worker
+    job = manager.submit("chat", cwd=str(tmp_path), prompt="ephemeral", ephemeral=True)
+    detail = await manager.result("chat", job["id"], wait_sec=5)
+    assert detail["status"] == "failed", detail
+    assert "临时会话连接中断" in detail["error"]
+    calls = (tmp_path / "requests.txt").read_text(encoding="utf-8").splitlines()
+    assert calls.count("thread/start") == 1
+    assert "thread/read" not in calls
+    assert len(children) == 1
+
+
+@pytest.mark.parametrize("scenario", ["review-ok", "review-recorded"])
+async def test_stdio_native_review_and_recovery(worker, tmp_path, scenario):
+    manager, children = worker
+    job = manager.submit_review(
+        "chat",
+        cwd=str(tmp_path),
+        target_type="uncommitted_changes",
+        ephemeral=(scenario == "review-ok"),
+    )
+    detail = await manager.result("chat", job["id"], wait_sec=5)
+    assert detail["status"] == "completed", detail
+    expected_output = "STDIO-REVIEW-OK" if scenario == "review-ok" else "REVIEW-RECOVERED"
+    assert detail["output"] == expected_output
+    calls = (tmp_path / "requests.txt").read_text(encoding="utf-8").splitlines()
+    assert calls.count("review/start") == 1
+    assert "turn/start" not in calls
+    assert all(child.poll() is not None for child in children)

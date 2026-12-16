@@ -9,7 +9,7 @@ function setup(t, app, overrides = {}) {
   const connection = new PanelConnection(app, {
     readQueue: () => connection.call("codex_list", {}),
     onSync() {},
-    onState: (message, manual) => states.push({ message, manual }),
+    onState: (message, manual, waiting = false) => states.push({ message, manual, waiting }),
     visible: () => true,
     wantsPoll: () => true,
     ...overrides,
@@ -144,4 +144,94 @@ test("a history timeout leaves the connection usable and other timeouts still tr
   assert.equal(connection.online, true);
   await assert.rejects(connection.call("codex_result", {}), { code: "REQUEST_TIMEOUT" });
   assert.equal(connection.online, false);
+});
+
+test("waiting for conversation keeps polling without error backoff and recovers when bound", async t => {
+  let bound = false;
+  let hidden = false;
+  let syncCalls = [];
+  const app = {
+    async connect() {},
+    async callServerTool() {},
+  };
+  const { connection, states } = setup(t, app, {
+    visible: () => !hidden,
+    readQueue: async () => (bound ? undefined : { waiting: true }),
+    onSync: recovered => syncCalls.push(recovered),
+  });
+
+  await connection.sync();
+  assert.equal(connection.linked, true);
+  assert.equal(connection.online, false);
+  assert.equal(connection.waiting, true);
+  assert.equal(connection.failures, 0);
+  assert.deepEqual(states, [{ message: "", manual: false, waiting: true }]);
+  assert.deepEqual(syncCalls, []);
+
+  for (let i = 0; i < 4; i++) {
+    t.mock.timers.tick(5000);
+    await flush();
+  }
+  assert.equal(connection.waiting, true);
+  assert.equal(connection.failures, 0);
+  assert.equal(states.length, 1);
+
+  hidden = true;
+  connection.schedule();
+  t.mock.timers.tick(15000);
+  await flush();
+  assert.equal(connection.waiting, true);
+
+  hidden = false;
+  bound = true;
+  connection.refresh();
+  await flush();
+  assert.equal(connection.online, true);
+  assert.equal(connection.waiting, false);
+  assert.equal(connection.failures, 0);
+  assert.deepEqual(states.at(-1), { message: "", manual: false, waiting: false });
+  assert.deepEqual(syncCalls, [true]);
+});
+
+test("missing_conversation_id rejection enters waiting state and transport close recovers back to waiting", async t => {
+  let mode = "missing_error";
+  const app = {
+    async connect() {},
+    async callServerTool() {},
+  };
+  const { connection, states } = setup(t, app, {
+    readQueue: async () => {
+      if (mode === "missing_error") {
+        throw Object.assign(new Error("Open Codex Worker in an Antigravity App conversation."), {
+          code: "missing_conversation_id",
+        });
+      }
+      if (mode === "waiting") return { waiting: true };
+    },
+  });
+
+  await connection.sync();
+  assert.equal(connection.waiting, true);
+  assert.equal(connection.online, false);
+  assert.equal(connection.failures, 0);
+  assert.deepEqual(states, [{ message: "", manual: false, waiting: true }]);
+
+  mode = "waiting";
+  app.onclose();
+  assert.equal(connection.waiting, false);
+  assert.equal(connection.failures, 1);
+  assert.equal(states.at(-1).waiting, false);
+
+  t.mock.timers.tick(1000);
+  await flush();
+  assert.equal(connection.linked, true);
+  assert.equal(connection.waiting, true);
+  assert.equal(connection.failures, 0);
+  assert.deepEqual(states.at(-1), { message: "", manual: false, waiting: true });
+
+  mode = "bound";
+  connection.refresh();
+  await flush();
+  assert.equal(connection.online, true);
+  assert.equal(connection.waiting, false);
 });

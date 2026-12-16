@@ -19,19 +19,32 @@ async def smoke(root, data, work, discovery_only=False):
         await session.initialize()
         tools = {tool.name: tool for tool in (await session.list_tools()).tools}
         assert tools.keys() == {
-            "codex_monitor", "codex_run", "codex_result", "codex_cancel",
-            "codex_steer", "codex_list", "codex_settings", "codex_models", "codex_history",
+            "codex_monitor", "codex_run", "codex_review", "codex_result", "codex_cancel",
+            "codex_steer", "codex_list", "codex_settings", "codex_models",
+            "codex_history", "codex_diff",
         }, tools.keys()
+        assert all(tool.annotations and tool.annotations.open_world_hint is False for tool in tools.values())
+        assert tools["codex_list"].annotations.read_only_hint is True
+        assert tools["codex_review"].annotations.read_only_hint is True
+        assert tools["codex_review"].annotations.destructive_hint is False
+        assert "concurrency" not in tools["codex_list"].input_schema["properties"]
         assert tools["codex_run"].input_schema["properties"]["timeout_sec"]["default"] is None
+        assert tools["codex_run"].input_schema["properties"]["wait_sec"]["maximum"] == 120
+        assert tools["codex_result"].input_schema["properties"]["wait_sec"]["maximum"] == 120
+        assert "enum" not in json.dumps(tools["codex_run"].input_schema["properties"]["effort"])
         monitor_meta = tools["codex_monitor"].meta
         assert monitor_meta["com.google.antigravity/ui"]["entrypoints"][0]["type"] == "aux_pane"
         assert tools["codex_history"].meta["ui"] == {
             "resourceUri": "ui://codex-worker/monitor.html", "visibility": ["app"],
         }
+        assert tools["codex_diff"].meta["ui"] == {
+            "resourceUri": "ui://codex-worker/monitor.html", "visibility": ["app"],
+        }
         html = await session.read_resource("ui://codex-worker/monitor.html")
         ui = html.contents[0].text
         assert len(ui.encode("utf-8")) < 10 * 1024 * 1024
-        assert all(tool in ui for tool in ("codex_result", "codex_settings", "codex_models", "codex_history"))
+        assert all(tool in ui for tool in ("codex_result", "codex_settings", "codex_models", "codex_history", "codex_diff"))
+        assert "waiting_for_conversation" in ui and "missing_conversation_id" in ui
         assert "<!--bundle-->" not in ui and "codex://threads/" not in ui
 
         async def call(name, args=None, chat="A"):
@@ -52,17 +65,28 @@ async def smoke(root, data, work, discovery_only=False):
         async def wait_for_command(job):
             for _ in range(100):
                 detail = await call("codex_result", {"job_id": job["id"], "include_events": True})
-                if detail["status"] == "running" and any(e["text"] == "正在执行命令" for e in detail["events"]):
+                if detail["status"] == "running" and any(e["text"].startswith("正在执行命令") for e in detail["events"]):
                     return
                 await asyncio.sleep(0.3)
             raise AssertionError(f"No running command observed for {job['id']}")
 
-        assert (await call("codex_monitor"))["limit"] == 2
-        initial = {"model": None, "effort": None, "limit": 2, "default_timeout_sec": 86400}
+        for unbound_tool in ("codex_monitor", "codex_list"):
+            unbound = await session.call_tool(unbound_tool, {})
+            assert not unbound.is_error, unbound.content
+            unbound_data = unbound.structured_content or json.loads(unbound.content[0].text)
+            assert unbound_data.get("result", unbound_data) == {
+                "concurrency": 2, "jobs": [], "waiting_for_conversation": True,
+            }
+        unbound_settings = await session.call_tool("codex_settings", {})
+        assert unbound_settings.is_error
+        assert unbound_settings.structured_content == {"code": "missing_conversation_id"}
+
+        assert (await call("codex_monitor"))["concurrency"] == 2
+        initial = {"model": None, "effort": None, "concurrency": 2, "default_timeout_sec": 86400}
         assert await call("codex_settings") == initial
         assert (await call("codex_models", {"refresh": False})) == {"models": []}
         if discovery_only:
-            print("PASS MCP handshake / nine tools / monitor resource / chat settings", flush=True)
+            print("PASS MCP handshake / eleven tools / monitor resource / chat settings", flush=True)
             return
         catalog = (await call("codex_models"))["models"]
         assert catalog
@@ -74,13 +98,18 @@ async def smoke(root, data, work, discovery_only=False):
         assert chosen["displayName"] and (not supported or effort in supported), chosen
         defaults = {"model": model, "effort": effort if supported else None, "concurrency": 1, "default_timeout_sec": 600}
         assert await call("codex_settings", {"settings": defaults}) == {
-            "model": model, "effort": defaults["effort"], "limit": 1, "default_timeout_sec": 600,
+            "model": model, "effort": defaults["effort"], "concurrency": 1, "default_timeout_sec": 600,
         }
-        assert (await call("codex_list", {"concurrency": 8}))["limit"] == 8
-        assert (await call("codex_list", {"concurrency": 1}))["limit"] == 1
+        assert await call("codex_settings", {"settings": {"concurrency": 8}}) == {
+            "model": model, "effort": defaults["effort"], "concurrency": 8, "default_timeout_sec": 600,
+        }
+        assert (await call("codex_list"))["concurrency"] == 8
+        assert await call("codex_settings", {"settings": {"concurrency": 1}}) == {
+            "model": model, "effort": defaults["effort"], "concurrency": 1, "default_timeout_sec": 600,
+        }
         assert await call("codex_settings", chat="B") == initial
-        assert (await call("codex_list"))["limit"] == 1
-        assert (await call("codex_list", chat="B")) == {"limit": 2, "jobs": []}
+        assert (await call("codex_list"))["concurrency"] == 1
+        assert (await call("codex_list", chat="B")) == {"concurrency": 2, "jobs": []}
         print(f"PASS native catalog ({len(catalog)} models) / settings isolation", flush=True)
         nonce = "worker-" + uuid4().hex[:10]
         write = await call("codex_run", {"title": "Test file edit", "cwd": str(work), "sandbox": "workspace-write",

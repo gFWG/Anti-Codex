@@ -44,11 +44,19 @@ class Job:
     output = ""
     token_usage = None
     def __init__(self):
-        self.notes, self.files = [], []
+        self.notes, self.files, self.commands, self.file_diffs = [], [], [], []
+        self.turn_diff = None
     def note(self, value):
         self.notes.append(value)
     def changed(self, path, kind):
         self.files.append((path, kind))
+    def record_command(self, item_id, **entry):
+        self.commands.append((item_id, entry))
+    def set_turn_diff(self, diff):
+        self.turn_diff = diff
+    def record_file_diff(self, path, kind, diff):
+        if diff:
+            self.file_diffs.append((path, kind, diff))
 
 
 class Handle:
@@ -296,7 +304,9 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_safe_activity_and_final_precedence(self):
         job = Job()
-        command = item("commandExecution", status="failed", exit_code=2, command="private")
+        command = item("commandExecution", id="cmd1", status="failed", exit_code=2, duration_ms=1500,
+                       command="pytest -q\necho second line",
+                       command_actions=[NS(root=NS(type="unknown"))])
         events = [event("item/started", item=command), event("item/completed", item=command),
                   NS(method="error", payload=backend.UnknownNotification(params={"turnId": "turn"})),
                   event("item/completed", item=item("agentMessage", phase="final_answer", text="final")),
@@ -304,8 +314,81 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
                   event("turn/completed", turn=NS(id="turn", status="completed", error=None))]
         await self.run_with(job, Handle(events))
         self.assertEqual(job.output, "final")
-        self.assertIn("命令执行失败（退出码 2）", job.notes)
-        self.assertTrue(all("private" not in note for note in job.notes))
+        self.assertIn("正在执行命令：pytest -q …", job.notes)
+        self.assertIn("命令执行失败（退出码 2，1.5s）：pytest -q …", job.notes)
+        self.assertTrue(all("secret" not in note for note in job.notes))
+        self.assertEqual(job.commands[-1][1]["status"], "failed")
+        self.assertEqual(job.commands[-1][1]["exit_code"], 2)
+        self.assertEqual(job.commands[-1][1]["duration_ms"], 1500)
+
+    async def test_metadata_backfill_reroute_live_usage_and_diffs(self):
+        live_usages = []
+        handle = Handle([
+            event("turn/diff/updated", thread_id="actual-thread", turn_id="turn",
+                  diff="--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-a\n+b\n"),
+            event("model/rerouted", thread_id="actual-thread", turn_id="turn", to_model="gpt-6.3-astra"),
+            token_usage(25, 5),
+            event("item/completed", item=NS(root=item(
+                "fileChange", status="completed",
+                changes=[NS(path="app.py", kind=NS(root=NS(type="update", move_path=None)), diff="@@ -1 +1 @@\n-a\n+b\n")],
+            ))),
+            event("turn/completed", turn=NS(id="turn", status="completed", error=None)),
+        ])
+        orig_stream = handle.stream
+
+        async def observing_stream():
+            async for ev in orig_stream():
+                yield ev
+                live_usages.append(job.token_usage)
+
+        handle.stream = observing_stream
+        job = Job()
+        job.model = None
+        job.effort = None
+        client = Client(handle)
+        client._client = NS()
+
+        async def thread_start(**kwargs):
+            client.thread_options = kwargs
+            return NS(model="gpt-6-luna", reasoning_effort=NS(value="persistent"), thread=NS(id="actual-thread"))
+
+        client._client.thread_start = thread_start
+        async def api_thread_start(**kwargs):
+            await client._client.thread_start(**kwargs)
+            return client
+        client.thread_start = api_thread_start
+        self.client_type.return_value = client
+
+        await backend.run_job(job)
+        self.assertEqual(job.model, "gpt-6.3-astra")
+        self.assertEqual(job.effort, "persistent")
+        self.assertIn("模型已切换为 gpt-6.3-astra", job.notes)
+        self.assertIn("文件修改完成（1 个文件：app.py）", job.notes)
+        self.assertIn({"input_tokens": 25, "output_tokens": 5, "total_tokens": 30}, live_usages)
+        self.assertIn("+b", job.turn_diff)
+        self.assertEqual(job.file_diffs[0][0], "app.py")
+
+    async def test_resume_does_not_overwrite_explicit_effort(self):
+        job = Job()
+        job.thread_id = "prev-thread"
+        job.model = None
+        job.effort = "low"
+        client = Client(Handle([event("turn/completed", turn=NS(id="turn", status="completed", error=None))]))
+        client._client = NS()
+
+        async def thread_resume(thread_id, **kwargs):
+            return NS(model="gpt-6.3-astra", reasoning_effort=NS(value="persistent"), thread=NS(id=thread_id))
+
+        client._client.thread_resume = thread_resume
+        async def api_thread_resume(thread_id, **kwargs):
+            await client._client.thread_resume(thread_id, **kwargs)
+            return client
+        client.thread_resume = api_thread_resume
+        self.client_type.return_value = client
+
+        await backend.run_job(job)
+        self.assertEqual(job.model, "gpt-6.3-astra")
+        self.assertEqual(job.effort, "low")
 
     async def test_cancel_during_sdk_entry_waits_then_closes(self):
         job = Job()
@@ -412,6 +495,101 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 await runtime.prepare_runtime()
         self.assertTrue(closed.is_set())
         self.assertFalse(runtime._install_lock.locked())
+
+    async def test_fork_ephemeral_images_output_schema_and_review(self):
+        # 1. Fork + ephemeral + images + output_schema
+        schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "additionalProperties": False}
+        job = Job()
+        job.model = None
+        job.effort = None
+        job.fork_thread_id = "11111111-1111-4111-8111-111111111111"
+        job.forked_from_thread_id = job.fork_thread_id
+        job.ephemeral = True
+        job.images = ("/tmp/a.png", "/tmp/b.jpg")
+        job.output_schema = schema
+
+        handle = Handle([event("turn/completed", turn=NS(id="turn", status="completed", error=None))])
+        client = Client(handle)
+        client.id = "forked-thread-id"
+        client._client = NS()
+
+        async def low_fork(thread_id, **kwargs):
+            return NS(model="gpt-6.3-astra", reasoning_effort=NS(value="high"), thread=NS(id="forked-thread-id"))
+
+        client._client.thread_fork = low_fork
+
+        async def api_fork(thread_id, **kwargs):
+            client.forked = (thread_id, kwargs)
+            await client._client.thread_fork(thread_id, **kwargs)
+            return client
+
+        client.thread_fork = api_fork
+        captured_turn = {}
+
+        async def api_turn(prompt, **kwargs):
+            captured_turn["input"] = prompt
+            captured_turn["kwargs"] = kwargs
+            return handle
+
+        client.turn = api_turn
+
+        with patch.object(backend.runtime, "prepare_runtime"), \
+             patch.object(backend, "AsyncCodex", return_value=client):
+            await backend.run_job(job)
+
+        self.assertEqual(client.forked[0], "11111111-1111-4111-8111-111111111111")
+        self.assertIs(client.forked[1]["ephemeral"], True)
+        self.assertEqual(job.thread_id, "forked-thread-id")
+        self.assertEqual((job.model, job.effort), ("gpt-6.3-astra", "high"))
+        self.assertEqual(
+            captured_turn["input"],
+            [backend.TextInput("hello"), backend.LocalImageInput("/tmp/a.png"), backend.LocalImageInput("/tmp/b.jpg")],
+        )
+        self.assertEqual(captured_turn["kwargs"]["output_schema"], schema)
+
+        # 2. Ephemeral disconnect skips _read_saved_result.
+        eph_job = Job()
+        eph_job.ephemeral = True
+        eph_handle = Handle([RuntimeError("stream dropped")])
+        eph_handle.stream = AsyncMock(side_effect=RuntimeError("dropped"))
+
+        async def broken_stream():
+            if False:
+                yield None
+            raise RuntimeError("dropped")
+
+        eph_handle.stream = broken_stream
+        eph_client = Client(eph_handle)
+        with patch.object(backend.runtime, "prepare_runtime"), \
+             patch.object(backend, "AsyncCodex", return_value=eph_client), \
+             patch.object(backend, "_read_saved_result") as read_saved:
+            with self.assertRaisesRegex(RuntimeError, "临时会话连接中断"):
+                await backend.run_job(eph_job)
+        read_saved.assert_not_called()
+
+        # 3. Native review passes model_reasoning_effort and captures exitedReviewMode.
+        rev_job = Job()
+        rev_job.job_kind = "review"
+        rev_job.sandbox = "read-only"
+        rev_job.ephemeral = True
+        rev_job.effort = "high"
+        rev_job.review_target = {"type": "uncommittedChanges"}
+        rev_handle = Handle([
+            event("item/started", item=NS(root=item("enteredReviewMode", review="uncommitted changes"))),
+            event("item/completed", item=NS(root=item("exitedReviewMode", review="Looks clean."))),
+            event("turn/completed", turn=NS(id="turn", status="completed", error=None)),
+        ])
+        rev_client = Client(rev_handle)
+        with patch.object(backend.runtime, "prepare_runtime"), \
+             patch.object(backend, "AsyncCodex", return_value=rev_client), \
+             patch.object(backend, "_start_review_turn", AsyncMock(return_value=rev_handle)) as start_rev:
+            await backend.run_job(rev_job)
+        self.assertEqual(rev_client.thread_options["config"], {"model_reasoning_effort": "high"})
+        self.assertIs(rev_client.thread_options["ephemeral"], True)
+        start_rev.assert_awaited_once_with(rev_client, "actual-thread", {"type": "uncommittedChanges"})
+        self.assertEqual(rev_job.output, "Looks clean.")
+        self.assertIn("开始代码审查：uncommitted changes", rev_job.notes)
+        self.assertIn("代码审查完成", rev_job.notes)
 
 
 if __name__ == "__main__": unittest.main()

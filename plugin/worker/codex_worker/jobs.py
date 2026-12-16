@@ -2,23 +2,139 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import time
 import uuid
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-TERMINAL_MESSAGES = {"completed": "已完成", "failed": "运行失败", "cancelled": "已取消", "timed_out": "运行超时"}
+if TYPE_CHECKING:
+    from .store import PersistedJob
+
+TERMINAL_MESSAGES = {
+    "completed": "已完成",
+    "failed": "运行失败",
+    "cancelled": "已取消",
+    "timed_out": "运行超时",
+    "interrupted": "Worker 重启中断",
+}
 MAX_JOBS = 128
 MAX_CHAT_JOBS = 32
 MAX_CHATS = 128
 MAX_EVENTS = 100
 MAX_FILES = 100
+MAX_COMMANDS = 50
+MAX_DIFF_BYTES = 256 * 1024
+RESULT_DIFF_BYTES = 128 * 1024
+WAIT_ANY_OUTPUT_BYTES = 256 * 1024
 MAX_OUTPUT = 100_000
 MAX_TIMEOUT_SEC = 86400
+MAX_WAIT_SEC = 120
 MAX_CONCURRENCY = 8
+MAX_IMAGES = 8
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
+SUPPORTED_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
+MAX_OUTPUT_SCHEMA_BYTES = 64 * 1024
+VALID_JOB_KINDS = ("turn", "review")
 STEER_ACK_TIMEOUT = 30
+_UNSET = object()
+
+
+def _validate_wait_sec(wait_sec: float) -> float:
+    if isinstance(wait_sec, bool) or not isinstance(wait_sec, (int, float)) or not 0 <= wait_sec <= MAX_WAIT_SEC:
+        raise ValueError(f"wait_sec must be between 0 and {MAX_WAIT_SEC}")
+    return float(wait_sec)
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> tuple[str, bool]:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text, False
+    sliced = encoded[:max_bytes].decode("utf-8", errors="ignore")
+    newline = sliced.rfind("\n")
+    if newline >= len(sliced) // 2:
+        sliced = sliced[: newline + 1]
+    return sliced, True
+
+
+def _count_diff_lines(diff: str) -> tuple[int, int]:
+    added = 0
+    removed = 0
+    lines = diff.splitlines()
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if line.startswith("--- ") and index + 1 < len(lines) and lines[index + 1].startswith("+++ "):
+            index += 2
+            continue
+        if line.startswith(("diff --git ", "index ", "@@ ", "\\ ")):
+            index += 1
+            continue
+        if line.startswith("+"):
+            added += 1
+        elif line.startswith("-"):
+            removed += 1
+        index += 1
+    return added, removed
+
+
+def _norm_diff_path(path: str) -> str:
+    cleaned = path.strip().strip('"').replace("\\", "/")
+    if cleaned.startswith(("a/", "b/")):
+        cleaned = cleaned[2:]
+    if cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned
+
+
+def _split_diff_sections(diff: str) -> list[tuple[str | None, str]]:
+    lines = diff.splitlines(keepends=True)
+    if not lines:
+        return []
+    starts = [i for i, line in enumerate(lines) if line.startswith("diff --git ")]
+    if not starts:
+        starts = [
+            i for i in range(len(lines) - 1)
+            if lines[i].startswith("--- ") and lines[i + 1].startswith("+++ ")
+        ]
+    if not starts:
+        return [(None, diff)]
+    sections = []
+    for pos, start in enumerate(starts):
+        end = starts[pos + 1] if pos + 1 < len(starts) else len(lines)
+        chunk = "".join(lines[start:end])
+        path = None
+        for line in lines[start:end]:
+            if line.startswith("+++ "):
+                candidate = line[4:].strip()
+                if candidate != "/dev/null":
+                    path = _norm_diff_path(candidate)
+                break
+        if path is None:
+            for line in lines[start:end]:
+                if line.startswith("--- "):
+                    candidate = line[4:].strip()
+                    if candidate != "/dev/null":
+                        path = _norm_diff_path(candidate)
+                    break
+        if path is None and lines[start].startswith("diff --git "):
+            parts = lines[start].strip().split()
+            if len(parts) >= 4:
+                path = _norm_diff_path(parts[-1])
+        sections.append((path, chunk))
+    return sections
+
+
+def _paths_match(section_path: str, target_path: str) -> bool:
+    left = _norm_diff_path(section_path)
+    right = _norm_diff_path(target_path)
+    if not left or not right:
+        return False
+    return left == right or right.endswith("/" + left) or left.endswith("/" + right)
 
 
 def _text(value, name, maximum, required=False):
@@ -29,13 +145,94 @@ def _text(value, name, maximum, required=False):
     return value.strip()
 
 
-def _thread_id(value):
+def _thread_id(value, name="thread_id"):
     if value is None:
         return None
     try:
-        return str(uuid.UUID(_text(value, "thread_id", 512, True)))
+        return str(uuid.UUID(_text(value, name, 512, True)))
     except (ValueError, AttributeError):
-        raise ValueError("thread_id must be a UUID") from None
+        raise ValueError(f"{name} must be a UUID") from None
+
+
+def _validate_images(images) -> tuple[str, ...]:
+    if images is None:
+        return ()
+    if isinstance(images, (str, bytes)) or not isinstance(images, (list, tuple)):
+        raise ValueError("images must be a non-empty list of absolute image file paths")
+    if not 1 <= len(images) <= MAX_IMAGES:
+        raise ValueError(f"images must contain between 1 and {MAX_IMAGES} items")
+    resolved_paths: list[str] = []
+    for raw in images:
+        text = _text(raw, "images item", 4096, True)
+        path = Path(text)
+        if not path.is_absolute():
+            raise ValueError("images item must be an absolute path")
+        if not path.is_file():
+            raise ValueError(f"image file not found: {text}")
+        resolved = path.resolve(strict=True)
+        if not resolved.is_file():
+            raise ValueError(f"image file not found: {text}")
+        if resolved.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
+            raise ValueError(
+                f"unsupported image format {resolved.suffix or '(none)'}; "
+                f"supported: {', '.join(sorted(SUPPORTED_IMAGE_EXTENSIONS))}"
+            )
+        size = resolved.stat().st_size
+        if size <= 0 or size > MAX_IMAGE_BYTES:
+            raise ValueError(f"image file must be non-empty and at most {MAX_IMAGE_BYTES} bytes")
+        resolved_paths.append(str(resolved))
+    return tuple(resolved_paths)
+
+
+def _validate_output_schema(output_schema) -> dict | None:
+    if output_schema is None:
+        return None
+    if not isinstance(output_schema, dict):
+        raise ValueError("output_schema must be a JSON Schema object")
+    try:
+        raw = json.dumps(output_schema, allow_nan=False)
+    except (TypeError, ValueError):
+        raise ValueError("output_schema must be a JSON-serializable object") from None
+    if len(raw.encode("utf-8")) > MAX_OUTPUT_SCHEMA_BYTES:
+        raise ValueError(f"output_schema exceeds {MAX_OUTPUT_SCHEMA_BYTES} bytes")
+    return json.loads(raw)
+
+
+def _validate_review_target(
+    target_type: str,
+    *,
+    branch: str | None = None,
+    sha: str | None = None,
+    commit_title: str | None = None,
+    instructions: str | None = None,
+) -> tuple[dict, str]:
+    if target_type == "uncommitted_changes":
+        if any(v is not None for v in (branch, sha, commit_title, instructions)):
+            raise ValueError("uncommitted_changes does not accept branch, sha, commit_title, or instructions")
+        return {"type": "uncommittedChanges"}, "审查未提交改动"
+    if target_type == "base_branch":
+        if any(v is not None for v in (sha, commit_title, instructions)):
+            raise ValueError("base_branch does not accept sha, commit_title, or instructions")
+        cleaned_branch = _text(branch, "branch", 256, True)
+        return {"type": "baseBranch", "branch": cleaned_branch}, f"审查分支差异：{cleaned_branch}"
+    if target_type == "commit":
+        if any(v is not None for v in (branch, instructions)):
+            raise ValueError("commit does not accept branch or instructions")
+        cleaned_sha = _text(sha, "sha", 128, True)
+        cleaned_title = _text(commit_title, "commit_title", 200)
+        payload: dict = {"type": "commit", "sha": cleaned_sha}
+        if cleaned_title is not None:
+            payload["title"] = cleaned_title
+        return payload, f"审查提交：{cleaned_sha[:12]}"
+    if target_type == "custom":
+        if any(v is not None for v in (branch, sha, commit_title)):
+            raise ValueError("custom does not accept branch, sha, or commit_title")
+        cleaned_instructions = _text(instructions, "instructions", 100_000, True)
+        return (
+            {"type": "custom", "instructions": cleaned_instructions},
+            cleaned_instructions.splitlines()[0][:100],
+        )
+    raise ValueError("invalid target_type")
 
 
 def _workspace(path: Path) -> str:
@@ -67,6 +264,14 @@ class Job:
     timeout_sec: float
     thread_id: str | None
     path_key: str = field(repr=False)
+    job_kind: str = "turn"
+    ephemeral: bool = False
+    fork_thread_id: str | None = field(default=None, repr=False)
+    forked_from_thread_id: str | None = None
+    output_schema: dict | None = field(default=None, repr=False)
+    images: tuple[str, ...] = field(default=(), repr=False)
+    image_count: int = 0
+    review_target: dict | None = field(default=None, repr=False)
     initial_prompt: str = field(init=False, repr=False)
     turn_id: str | None = None
     turn: object | None = None
@@ -76,8 +281,17 @@ class Job:
     error: str | None = None
     events: list = field(default_factory=list)
     files: list = field(default_factory=list)
+    commands: list = field(default_factory=list)
     events_omitted: int = 0
     files_omitted: int = 0
+    commands_omitted: int = 0
+    has_shell_commands: bool = False
+    turn_diff: str | None = field(default=None, repr=False)
+    turn_diff_truncated: bool = False
+    file_diffs: list = field(default_factory=list, repr=False)
+    file_diffs_bytes: int = field(default=0, repr=False)
+    file_diffs_truncated: bool = False
+    _command_index: dict[str, int] = field(default_factory=dict, repr=False)
     created_at: float = field(default_factory=time.time)
     started_at: float | None = None
     ended_at: float | None = None
@@ -91,9 +305,60 @@ class Job:
     done: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     entered: bool = field(default=False, repr=False)
     cancel_reason: str | None = field(default=None, repr=False)
+    restored: bool = False
+    _on_persist: Callable[[Job], None] | None = field(default=None, repr=False)
 
     def __post_init__(self):
         self.initial_prompt = self.prompt
+
+    def persist(self):
+        if self._on_persist is not None:
+            self._on_persist(self)
+
+    def _last_activity_age_sec(self, now: float) -> float | None:
+        if self.done.is_set() or self.status in TERMINAL_MESSAGES:
+            return None
+        candidates = [t for t in (self.last_native_event_at, self.last_event_at) if t is not None]
+        anchor = max(candidates) if candidates else (self.started_at or self.created_at)
+        return round(max(0.0, now - anchor), 1)
+
+    @classmethod
+    def from_persisted(cls, record: PersistedJob) -> Job:
+        try:
+            path_key = _workspace(Path(record.cwd))
+        except OSError:
+            path_key = os.path.normcase(record.cwd)
+        job = cls(
+            id=record.id,
+            chat=record.chat,
+            prompt="",
+            cwd=record.cwd,
+            title=record.title,
+            model=record.model,
+            effort=record.effort,
+            sandbox=record.sandbox,
+            timeout_sec=record.timeout_sec,
+            thread_id=record.thread_id,
+            path_key=path_key,
+            job_kind=record.job_kind if record.job_kind in VALID_JOB_KINDS else "turn",
+            ephemeral=bool(record.ephemeral),
+            forked_from_thread_id=record.forked_from_thread_id,
+            turn_id=record.turn_id,
+            status=record.status,
+            token_usage=record.token_usage,
+            error=record.error,
+            files=list(record.files),
+            commands_omitted=record.command_count,
+            has_shell_commands=record.has_shell_commands,
+            created_at=record.created_at,
+            started_at=record.started_at,
+            ended_at=record.ended_at,
+            last_event_at=record.last_event_at,
+            activity=record.activity,
+            restored=True,
+        )
+        job.done.set()
+        return job
 
     def note(self, message):
         message = str(message)[:1000]
@@ -113,39 +378,174 @@ class Job:
             return
         self.files.append(item)
 
+    def record_command(self, item_id, *, command, status, exit_code=None, duration_ms=None, actions=None):
+        self.has_shell_commands = True
+        entry = {
+            "command": str(command or "")[:240],
+            "status": str(status or "completed")[:50],
+            "exit_code": exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None,
+            "duration_ms": duration_ms if isinstance(duration_ms, int) and not isinstance(duration_ms, bool) else None,
+            "actions": [str(action)[:40] for action in (actions or ()) if action],
+        }
+        key = str(item_id) if item_id else None
+        if key and key in self._command_index:
+            self.commands[self._command_index[key]] = entry
+            return
+        if len(self.commands) >= MAX_COMMANDS:
+            del self.commands[0]
+            self.commands_omitted += 1
+            self._command_index = {
+                cmd_id: idx - 1
+                for cmd_id, idx in self._command_index.items()
+                if idx > 0
+            }
+        self.commands.append(entry)
+        if key:
+            self._command_index[key] = len(self.commands) - 1
+
+    def set_turn_diff(self, diff: str | None):
+        if not isinstance(diff, str) or not diff:
+            self.turn_diff = None
+            self.turn_diff_truncated = False
+            return
+        self.turn_diff, self.turn_diff_truncated = _truncate_utf8(diff, MAX_DIFF_BYTES)
+
+    def record_file_diff(self, path: str, kind: str, diff: str | None):
+        if not isinstance(diff, str) or not diff:
+            return
+        remaining = MAX_DIFF_BYTES - self.file_diffs_bytes
+        if remaining <= 0:
+            self.file_diffs_truncated = True
+            return
+        piece, truncated = _truncate_utf8(diff, remaining)
+        if truncated:
+            self.file_diffs_truncated = True
+        if not piece:
+            return
+        self.file_diffs.append({"path": str(path)[:1024], "kind": str(kind)[:100], "diff": piece})
+        self.file_diffs_bytes += len(piece.encode("utf-8"))
+
+    def get_diff(self, path: str | None = None, max_bytes: int | None = None) -> tuple[str, bool, int]:
+        if path is not None:
+            parts = []
+            for entry in self.file_diffs:
+                if _paths_match(entry["path"], path):
+                    chunk = entry["diff"]
+                    if not chunk.lstrip().startswith(("diff --git ", "--- ")):
+                        chunk = f"--- {entry['path']} ({entry['kind']})\n{chunk}"
+                    parts.append(chunk)
+            text = "\n".join(parts)
+            if not text and self.turn_diff:
+                matched = [
+                    section for sec_path, section in _split_diff_sections(self.turn_diff)
+                    if sec_path and _paths_match(sec_path, path)
+                ]
+                text = "".join(matched)
+            truncated = bool(text) and (self.file_diffs_truncated or self.turn_diff_truncated)
+        elif self.turn_diff:
+            text, truncated = self.turn_diff, self.turn_diff_truncated
+        elif self.file_diffs:
+            parts = []
+            for entry in self.file_diffs:
+                chunk = entry["diff"]
+                if not chunk.lstrip().startswith(("diff --git ", "--- ")):
+                    chunk = f"--- {entry['path']} ({entry['kind']})\n{chunk}"
+                parts.append(chunk)
+            text = "\n".join(parts)
+            truncated = self.file_diffs_truncated
+        else:
+            return "", False, 0
+
+        if not text:
+            return "", False, 0
+        total_bytes = len(text.encode("utf-8"))
+        if max_bytes is not None and total_bytes > max_bytes:
+            text, _ = _truncate_utf8(text, max_bytes)
+            truncated = True
+        return text, truncated, total_bytes
+
+    def _files_with_stats(self) -> list[dict]:
+        stats: list[tuple[str, int, int]] = []
+        if self.turn_diff:
+            for sec_path, section in _split_diff_sections(self.turn_diff):
+                if sec_path:
+                    added, removed = _count_diff_lines(section)
+                    stats.append((sec_path, added, removed))
+        if not stats and self.file_diffs:
+            by_path: dict[str, list[int]] = {}
+            for entry in self.file_diffs:
+                added, removed = _count_diff_lines(entry["diff"])
+                counts = by_path.setdefault(entry["path"], [0, 0])
+                counts[0] += added
+                counts[1] += removed
+            stats = [(path, counts[0], counts[1]) for path, counts in by_path.items()]
+        enriched = []
+        for item in self.files:
+            copy = dict(item)
+            matched = next(((a, r) for sec_path, a, r in stats if _paths_match(sec_path, item["path"])), None)
+            if matched is not None:
+                copy["added"], copy["removed"] = matched
+            enriched.append(copy)
+        return enriched
+
     def conflicts_with(self, other):
         if self.thread_id and other.thread_id and self.thread_id == _thread_id(other.thread_id):
+            return True
+        if self.fork_thread_id and other.thread_id and self.fork_thread_id == _thread_id(other.thread_id):
+            return True
+        if other.fork_thread_id and self.thread_id and other.fork_thread_id == _thread_id(self.thread_id):
             return True
         return self.sandbox == other.sandbox == "workspace-write" and _overlap(self.path_key, other.path_key)
 
     def finish(self):
         self.note(TERMINAL_MESSAGES.get(self.status, self.status))
+        if self.status != "completed":
+            self.token_usage = None
         self.prompt = ""
+        self.output_schema = None
+        self.images = ()
+        self.review_target = None
         self.turn = None
         self.health = "normal"
         self.ended_at = time.time()
         self.done.set()
 
     def summary(self) -> dict:
-        end = self.ended_at or time.time()
+        now = time.time()
+        end = self.ended_at or now
         fields = (
             "id", "title", "status", "model", "effort", "cwd", "sandbox",
             "thread_id", "turn_id", "created_at", "started_at", "ended_at",
             "last_event_at", "activity", "health", "last_native_event_at", "last_probe_at",
         )
         result = {name: getattr(self, name) for name in fields}
+        result["job_kind"] = self.job_kind
+        result["ephemeral"] = self.ephemeral
+        if self.forked_from_thread_id:
+            result["forked_from_thread_id"] = self.forked_from_thread_id
+        if self.image_count > 0:
+            result["image_count"] = self.image_count
+        result["token_usage"] = self.token_usage
         result["elapsed_sec"] = max(0, end - self.started_at) if self.started_at else 0
+        result["last_activity_age_sec"] = self._last_activity_age_sec(now)
+        if self.restored:
+            result["restored"] = True
         return result
 
     def detail(self) -> dict:
         output = str(self.output)
         if len(output) > MAX_OUTPUT:
             output = output[:MAX_OUTPUT] + "\n[output truncated]"
+        _, _, diff_bytes = self.get_diff()
         return self.summary() | {
             "output": output, "token_usage": self.token_usage,
             "error": self.error, "events": list(self.events),
-            "files": list(self.files), "events_omitted": self.events_omitted,
+            "files": self._files_with_stats(), "events_omitted": self.events_omitted,
             "files_omitted": self.files_omitted,
+            "has_diff": diff_bytes > 0,
+            "diff_bytes": diff_bytes,
+            "has_shell_commands": self.has_shell_commands,
+            "command_count": len(self.commands) + self.commands_omitted,
         }
 
 
@@ -153,7 +553,7 @@ class Job:
 class ChatSettings:
     model: str | None = None
     effort: str | None = None
-    limit: int = 2
+    concurrency: int = 2
     default_timeout_sec: int = MAX_TIMEOUT_SEC
 
 
@@ -161,12 +561,40 @@ DEFAULT_SETTINGS = ChatSettings()
 
 
 class Manager:
-    def __init__(self, runner):
+    def __init__(self, runner, store=None):
         self.runner = runner
         self.queues = {}
         self.preferences: dict[str, ChatSettings] = {}
+        self.chat_updated_at: dict[str, float] = {}
         self.active = []
         self.closed = False
+        self.store = None
+        if store is not None:
+            self.attach_store(store)
+
+    def attach_store(self, store) -> None:
+        self.store = store
+        loaded = store.load(max_chats=MAX_CHATS, max_chat_jobs=MAX_CHAT_JOBS, max_jobs=MAX_JOBS)
+        all_chats = sorted(
+            set(loaded.preferences) | set(loaded.jobs_by_chat),
+            key=lambda chat: loaded.chat_updated_at.get(chat, 0.0),
+            reverse=True,
+        )
+        for chat in all_chats:
+            if chat not in self.queues and len(self.queues) >= MAX_CHATS:
+                continue
+            if chat not in self.queues:
+                jobs = [Job.from_persisted(record) for record in loaded.jobs_by_chat.get(chat, [])]
+                for job in jobs:
+                    job._on_persist = self._persist_job
+                self.queues[chat] = jobs
+            if chat in loaded.preferences and chat not in self.preferences:
+                self.preferences[chat] = loaded.preferences[chat]
+            self.chat_updated_at.setdefault(chat, loaded.chat_updated_at.get(chat, 0.0))
+
+    def _persist_job(self, job: Job) -> None:
+        if self.store is not None:
+            self.store.save_job(job)
 
     def _chat(self, chat):
         return _text(chat, "chat", 512, True)
@@ -185,9 +613,18 @@ class Manager:
             reclaimable = [(key, jobs) for key, jobs in self.queues.items() if all(j.done.is_set() for j in jobs)]
             if not reclaimable:
                 raise ValueError("too many chats")
-            old_chat, _ = min(reclaimable, key=lambda entry: max((j.ended_at for j in entry[1]), default=0))
+            old_chat, _ = min(
+                reclaimable,
+                key=lambda entry: max(
+                    max((j.ended_at or 0 for j in entry[1]), default=0),
+                    self.chat_updated_at.get(entry[0], 0),
+                ),
+            )
             del self.queues[old_chat]
             self.preferences.pop(old_chat, None)
+            self.chat_updated_at.pop(old_chat, None)
+            if self.store is not None:
+                self.store.delete_chat(old_chat)
         self.queues[chat] = []
 
     def _evict(self, jobs):
@@ -195,25 +632,62 @@ class Manager:
         if old is None:
             raise ValueError("job queue is full")
         self.queues[old.chat].remove(old)
+        if self.store is not None:
+            self.store.delete_job(old.id)
 
-    def submit(self, chat, *, prompt, cwd, title=None, model=None, effort=None, sandbox="read-only", timeout_sec=None, thread_id=None):
+    def _check_thread_ref(self, chat, ref_id: str | None) -> None:
+        if not ref_id:
+            return
+        for owner, entries in self.queues.items():
+            for existing in entries:
+                if existing.thread_id and _thread_id(existing.thread_id) == ref_id:
+                    if owner != chat:
+                        raise ValueError("thread belongs to another chat")
+                    if existing.ephemeral:
+                        raise ValueError("Cannot resume or fork an ephemeral thread")
+
+    def _enqueue(
+        self,
+        chat,
+        *,
+        prompt: str,
+        cwd: str,
+        title: str,
+        model: str | None,
+        effort: str | None,
+        sandbox: str,
+        timeout_sec: float | None,
+        thread_id: str | None,
+        fork_thread_id: str | None = None,
+        ephemeral: bool = False,
+        job_kind: str = "turn",
+        output_schema: dict | None = None,
+        images: tuple[str, ...] = (),
+        review_target: dict | None = None,
+    ) -> dict:
         if self.closed:
             raise ValueError("manager is shut down")
         asyncio.get_running_loop()
         chat = self._chat(chat)
-        _text(prompt, "prompt", 100_000, True)
         cwd = _text(cwd, "cwd", 4096, True)
         cwd_path = Path(cwd)
         if not cwd_path.is_absolute() or not cwd_path.is_dir():
             raise ValueError("cwd must be an absolute existing directory")
         cwd_path = cwd_path.resolve(strict=True)
         cwd = str(cwd_path)
-        title = _text(title, "title", 200) if title is not None else prompt.strip().splitlines()[0][:100]
         model = _text(model, "model", 200)
         effort = _text(effort, "effort", 100)
         thread_id = _thread_id(thread_id)
+        fork_thread_id = _thread_id(fork_thread_id, "fork_thread_id")
+        if thread_id and fork_thread_id:
+            raise ValueError("Cannot specify both thread_id and fork_thread_id")
+        if ephemeral and thread_id:
+            raise ValueError("ephemeral cannot be used when resuming an existing thread_id")
+        self._check_thread_ref(chat, thread_id)
+        self._check_thread_ref(chat, fork_thread_id)
+
         defaults = self.preferences.get(chat, DEFAULT_SETTINGS)
-        if thread_id is None:
+        if thread_id is None and fork_thread_id is None:
             model = model if model is not None else defaults.model
             if effort is None and model == defaults.model:
                 effort = defaults.effort
@@ -223,8 +697,7 @@ class Manager:
             timeout_sec = defaults.default_timeout_sec
         if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)) or not 1 <= timeout_sec <= MAX_TIMEOUT_SEC:
             raise ValueError(f"timeout_sec must be between 1 and {MAX_TIMEOUT_SEC}")
-        if thread_id and any(j.thread_id and _thread_id(j.thread_id) == thread_id and j.chat != chat for jobs in self.queues.values() for j in jobs):
-            raise ValueError("thread belongs to another chat")
+
         self._reserve_chat(chat)
         jobs = self.queues[chat]
         if len(jobs) >= MAX_CHAT_JOBS:
@@ -232,44 +705,240 @@ class Manager:
         all_jobs = [j for entries in self.queues.values() for j in entries]
         if len(all_jobs) >= MAX_JOBS:
             self._evict(all_jobs)
-        job = Job(uuid.uuid4().hex[:12], chat, prompt, cwd, title, model, effort, sandbox, timeout_sec, thread_id, _workspace(cwd_path))
+        job = Job(
+            uuid.uuid4().hex[:12], chat, prompt, cwd, title, model, effort, sandbox,
+            timeout_sec, thread_id, _workspace(cwd_path),
+            job_kind=job_kind,
+            ephemeral=ephemeral,
+            fork_thread_id=fork_thread_id,
+            forked_from_thread_id=fork_thread_id,
+            output_schema=output_schema,
+            images=images,
+            image_count=len(images),
+            review_target=review_target,
+            _on_persist=self._persist_job,
+        )
         job.note("等待运行")
+        self.chat_updated_at[chat] = time.time()
         jobs.append(job)
         self._schedule()
+        if job.status == "queued":
+            self._persist_job(job)
         return job.summary()
 
+    def submit(
+        self,
+        chat,
+        *,
+        prompt,
+        cwd,
+        title=None,
+        model=None,
+        effort=None,
+        sandbox="read-only",
+        timeout_sec=None,
+        thread_id=None,
+        fork_thread_id=None,
+        ephemeral=False,
+        output_schema=None,
+        images=None,
+    ):
+        _text(prompt, "prompt", 100_000, True)
+        if type(ephemeral) is not bool:
+            raise ValueError("ephemeral must be a boolean")
+        resolved_title = _text(title, "title", 200) if title is not None else prompt.strip().splitlines()[0][:100]
+        validated_schema = _validate_output_schema(output_schema)
+        validated_images = _validate_images(images)
+        return self._enqueue(
+            chat,
+            prompt=prompt,
+            cwd=cwd,
+            title=resolved_title,
+            model=model,
+            effort=effort,
+            sandbox=sandbox,
+            timeout_sec=timeout_sec,
+            thread_id=thread_id,
+            fork_thread_id=fork_thread_id,
+            ephemeral=ephemeral,
+            job_kind="turn",
+            output_schema=validated_schema,
+            images=validated_images,
+        )
+
+    async def submit_and_wait(
+        self,
+        chat,
+        *,
+        prompt,
+        cwd,
+        title=None,
+        model=None,
+        effort=None,
+        sandbox="read-only",
+        timeout_sec=None,
+        thread_id=None,
+        fork_thread_id=None,
+        ephemeral=False,
+        output_schema=None,
+        images=None,
+        wait_sec=0,
+    ) -> dict:
+        wait = _validate_wait_sec(wait_sec)
+        summary = self.submit(
+            chat,
+            prompt=prompt,
+            cwd=cwd,
+            title=title,
+            model=model,
+            effort=effort,
+            sandbox=sandbox,
+            timeout_sec=timeout_sec,
+            thread_id=thread_id,
+            fork_thread_id=fork_thread_id,
+            ephemeral=ephemeral,
+            output_schema=output_schema,
+            images=images,
+        )
+        if not wait:
+            return summary
+        return await self.result(
+            chat,
+            summary["id"],
+            wait,
+            include_events=False,
+            include_diff=False,
+            include_commands=False,
+        )
+
+    def submit_review(
+        self,
+        chat,
+        *,
+        cwd,
+        target_type="uncommitted_changes",
+        branch=None,
+        sha=None,
+        commit_title=None,
+        instructions=None,
+        title=None,
+        model=None,
+        effort=None,
+        thread_id=None,
+        ephemeral=None,
+        timeout_sec=None,
+    ):
+        review_target, default_title = _validate_review_target(
+            target_type,
+            branch=branch,
+            sha=sha,
+            commit_title=commit_title,
+            instructions=instructions,
+        )
+        if ephemeral is None:
+            resolved_ephemeral = thread_id is None
+        elif type(ephemeral) is not bool:
+            raise ValueError("ephemeral must be a boolean")
+        else:
+            resolved_ephemeral = ephemeral
+        if resolved_ephemeral and thread_id is not None:
+            raise ValueError("ephemeral cannot be used when reviewing on an existing thread_id")
+        resolved_title = _text(title, "title", 200) if title is not None else default_title
+        return self._enqueue(
+            chat,
+            prompt=default_title,
+            cwd=cwd,
+            title=resolved_title,
+            model=model,
+            effort=effort,
+            sandbox="read-only",
+            timeout_sec=timeout_sec,
+            thread_id=thread_id,
+            ephemeral=resolved_ephemeral,
+            job_kind="review",
+            review_target=review_target,
+        )
+
+    async def submit_review_and_wait(
+        self,
+        chat,
+        *,
+        cwd,
+        target_type="uncommitted_changes",
+        branch=None,
+        sha=None,
+        commit_title=None,
+        instructions=None,
+        title=None,
+        model=None,
+        effort=None,
+        thread_id=None,
+        ephemeral=None,
+        timeout_sec=None,
+        wait_sec=0,
+    ) -> dict:
+        wait = _validate_wait_sec(wait_sec)
+        summary = self.submit_review(
+            chat,
+            cwd=cwd,
+            target_type=target_type,
+            branch=branch,
+            sha=sha,
+            commit_title=commit_title,
+            instructions=instructions,
+            title=title,
+            model=model,
+            effort=effort,
+            thread_id=thread_id,
+            ephemeral=ephemeral,
+            timeout_sec=timeout_sec,
+        )
+        if not wait:
+            return summary
+        return await self.result(
+            chat,
+            summary["id"],
+            wait,
+            include_events=False,
+            include_diff=False,
+            include_commands=False,
+        )
+
     def _save_settings(self, chat, settings):
-        limit = settings.limit
-        if type(limit) is not int or not 1 <= limit <= MAX_CONCURRENCY:
-            raise ValueError(f"limit must be an integer from 1 to {MAX_CONCURRENCY}")
+        concurrency = settings.concurrency
+        if type(concurrency) is not int or not 1 <= concurrency <= MAX_CONCURRENCY:
+            raise ValueError(f"concurrency must be an integer from 1 to {MAX_CONCURRENCY}")
         timeout_sec = settings.default_timeout_sec
         if type(timeout_sec) is not int or not 1 <= timeout_sec <= MAX_TIMEOUT_SEC:
             raise ValueError(f"default_timeout_sec must be an integer from 1 to {MAX_TIMEOUT_SEC}")
         self._reserve_chat(chat)
         self.preferences[chat] = settings
+        now = time.time()
+        self.chat_updated_at[chat] = now
+        if self.store is not None:
+            self.store.save_settings(chat, settings, now)
         self._schedule()
 
     def settings(self, chat):
         chat = self._chat(chat)
         return asdict(self.preferences.get(chat, DEFAULT_SETTINGS))
 
-    def configure(self, chat, *, model, effort, limit, default_timeout_sec=None):
+    def configure(self, chat, *, model=_UNSET, effort=_UNSET, concurrency=_UNSET, default_timeout_sec=_UNSET):
         chat = self._chat(chat)
         previous = self.preferences.get(chat, DEFAULT_SETTINGS)
         settings = ChatSettings(
-            model=_text(model, "model", 200), effort=_text(effort, "effort", 100), limit=limit,
-            default_timeout_sec=previous.default_timeout_sec if default_timeout_sec is None else default_timeout_sec,
+            model=previous.model if model is _UNSET else _text(model, "model", 200),
+            effort=previous.effort if effort is _UNSET else _text(effort, "effort", 100),
+            concurrency=previous.concurrency if concurrency is _UNSET else concurrency,
+            default_timeout_sec=previous.default_timeout_sec if default_timeout_sec is _UNSET else default_timeout_sec,
         )
         self._save_settings(chat, settings)
         return asdict(settings)
 
-    def list(self, chat, limit=None):
+    def list(self, chat):
         chat = self._chat(chat)
         settings = self.preferences.get(chat, DEFAULT_SETTINGS)
-        if limit is not None:
-            settings = replace(settings, limit=limit)
-            self._save_settings(chat, settings)
-        return {"limit": settings.limit, "jobs": [j.summary() for j in self.queues.get(chat, [])]}
+        return {"concurrency": settings.concurrency, "jobs": [j.summary() for j in self.queues.get(chat, [])]}
 
     def _schedule(self):
         if self.closed:
@@ -281,7 +950,7 @@ class Manager:
         )
         blockers = self.active.copy()
         for job in queued:
-            if counts[job.chat] >= self.preferences.get(job.chat, DEFAULT_SETTINGS).limit:
+            if counts[job.chat] >= self.preferences.get(job.chat, DEFAULT_SETTINGS).concurrency:
                 continue
             # Older blocked writers go first across chats; readers may pass them.
             blocked = any(job.conflicts_with(other) for other in blockers)
@@ -290,6 +959,7 @@ class Manager:
                 continue
             self.active.append(job)
             job.status = "starting"
+            self._persist_job(job)
             job.task = asyncio.create_task(self._run(job))
             counts[job.chat] += 1
 
@@ -300,6 +970,7 @@ class Manager:
         if job.status == "queued":
             job.status = "cancelled"
             job.finish()
+            self._persist_job(job)
             self._schedule()
         elif job.entered and job.task and not job.task.done():
             job.task.cancel()
@@ -336,18 +1007,106 @@ class Manager:
                 job.error = "Job timed out"
             self.active.remove(job)
             job.finish()
+            self.chat_updated_at[job.chat] = time.time()
+            self._persist_job(job)
             self._schedule()
 
-    async def result(self, chat, job_id, wait_sec=0):
+    async def result(
+        self,
+        chat,
+        job_id,
+        wait_sec=0,
+        *,
+        include_events=True,
+        include_diff=False,
+        include_commands=False,
+    ):
         job = self.get_job(chat, job_id)
-        if isinstance(wait_sec, bool) or not isinstance(wait_sec, (int, float)) or not 0 <= wait_sec <= 60:
-            raise ValueError("wait_sec must be between 0 and 60")
-        if wait_sec and not job.done.is_set():
+        wait = _validate_wait_sec(wait_sec)
+        if wait and not job.done.is_set():
             try:
-                await asyncio.wait_for(job.done.wait(), wait_sec)
+                await asyncio.wait_for(job.done.wait(), wait)
             except TimeoutError:
                 pass
-        return job.detail()
+        detail = job.detail()
+        if not include_events:
+            detail.pop("events", None)
+        if include_commands:
+            detail["commands"] = list(job.commands)
+            detail["commands_omitted"] = job.commands_omitted
+        if include_diff:
+            diff_text, diff_truncated, _ = job.get_diff(max_bytes=RESULT_DIFF_BYTES)
+            detail["diff"] = diff_text
+            detail["diff_truncated"] = diff_truncated
+        return detail
+
+    async def result_many(
+        self,
+        chat,
+        job_ids,
+        wait_sec=0,
+        *,
+        include_events=False,
+        include_diff=False,
+        include_commands=False,
+    ) -> dict:
+        chat = self._chat(chat)
+        if include_diff or include_commands:
+            raise ValueError("include_diff and include_commands are only supported for a single job_id")
+        wait = _validate_wait_sec(wait_sec)
+        if isinstance(job_ids, (str, bytes)) or not isinstance(job_ids, (list, tuple)):
+            raise ValueError("job_ids must be a non-empty list of job IDs")
+        cleaned_ids = []
+        for raw in job_ids:
+            cleaned_ids.append(_text(raw, "job_ids item", 64, True))
+        unique_ids = list(dict.fromkeys(cleaned_ids))
+        if not 1 <= len(unique_ids) <= MAX_CHAT_JOBS:
+            raise ValueError(f"job_ids must contain between 1 and {MAX_CHAT_JOBS} unique job IDs")
+
+        watched = [self.get_job(chat, jid) for jid in unique_ids]
+        if wait and all(not job.done.is_set() for job in watched):
+            waiters = [asyncio.create_task(job.done.wait()) for job in watched]
+            try:
+                await asyncio.wait(waiters, timeout=wait, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for waiter in waiters:
+                    if not waiter.done():
+                        waiter.cancel()
+                await asyncio.gather(*waiters, return_exceptions=True)
+
+        ready_jobs = [job for job in watched if job.done.is_set()]
+        pending_jobs = [job for job in watched if not job.done.is_set()]
+
+        ready = []
+        for job in ready_jobs:
+            detail = job.detail()
+            if not include_events:
+                detail.pop("events", None)
+            ready.append(detail)
+
+        if ready:
+            total_bytes = sum(len(item["output"].encode("utf-8")) for item in ready)
+            if total_bytes > WAIT_ANY_OUTPUT_BYTES:
+                remaining = WAIT_ANY_OUTPUT_BYTES
+                order = sorted(range(len(ready)), key=lambda idx: len(ready[idx]["output"].encode("utf-8")))
+                notice = "\n[output truncated]"
+                notice_bytes = len(notice.encode("utf-8"))
+                for pos, idx in enumerate(order):
+                    left = len(order) - pos
+                    share = remaining // left
+                    text = ready[idx]["output"]
+                    encoded_len = len(text.encode("utf-8"))
+                    if encoded_len <= share:
+                        remaining -= encoded_len
+                    else:
+                        head_budget = max(0, share - notice_bytes)
+                        sliced, _ = _truncate_utf8(text, head_budget)
+                        ready[idx]["output"] = sliced + notice
+                        ready[idx]["output_truncated"] = True
+                        remaining -= len(ready[idx]["output"].encode("utf-8"))
+
+        pending = [job.summary() for job in pending_jobs]
+        return {"ready": ready, "pending": pending, "timed_out": len(ready) == 0}
 
     async def cancel(self, chat, job_id):
         job = self.get_job(chat, job_id)
@@ -357,6 +1116,8 @@ class Manager:
 
     async def steer(self, chat, job_id, instruction):
         job = self.get_job(chat, job_id)
+        if job.job_kind == "review":
+            raise ValueError("Native review jobs do not support steering")
         instruction = _text(instruction, "instruction", 100_000, True)
         if job.status != "running" or job.turn is None or job.cancel_reason:
             raise ValueError("job is not running")
@@ -388,3 +1149,5 @@ class Manager:
         for job in jobs:
             self._request_cancel(job, "cancelled")
         await asyncio.shield(asyncio.gather(*(job.done.wait() for job in jobs)))
+        if self.store is not None:
+            self.store.close()
