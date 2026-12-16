@@ -2,6 +2,7 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from functools import wraps
 from importlib.resources import files
 from typing import Annotated, Any, Literal
 
@@ -9,7 +10,9 @@ import anyio
 from mcp.server import MCPServer
 from mcp.server.apps import Apps
 from mcp.server.mcpserver.context import Context
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
+from openai_codex.errors import CodexError
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic.json_schema import SkipJsonSchema
 
@@ -104,6 +107,19 @@ def missing_conversation_result() -> CallToolResult:
         is_error=True,
         structured_content={"code": MISSING_CONVERSATION_CODE},
     )
+
+
+def _surface_tool_errors(fn):
+    """Map expected validation and backend errors to MCP ToolError so the model can read them."""
+    @wraps(fn)
+    async def wrapped(*args, **kwargs):
+        try:
+            return await fn(*args, **kwargs)
+        except ToolError:
+            raise
+        except (ValueError, CodexError, TimeoutError, RuntimeError) as exc:
+            raise ToolError(str(exc) or type(exc).__name__) from exc
+    return wrapped
 
 
 @asynccontextmanager
@@ -229,6 +245,7 @@ mcp = MCPServer("Codex Worker", lifespan=lifespan, extensions=[apps])
 
 
 @mcp.tool(annotations=EXEC_WRITE)
+@_surface_tool_errors
 async def codex_run(
     ctx: Context,
     prompt: Annotated[
@@ -308,6 +325,7 @@ async def codex_run(
 
 
 @mcp.tool(annotations=REVIEW_READ_ONLY)
+@_surface_tool_errors
 async def codex_review(
     ctx: Context,
     cwd: Annotated[str, Field(description="Existing absolute working directory on this computer.")],
@@ -389,6 +407,7 @@ async def codex_review(
 
 
 @mcp.tool(annotations=READ_ONLY)
+@_surface_tool_errors
 async def codex_list(ctx: Context) -> dict:
     """Read-only list of compact job summaries and current concurrency for this conversation (up to 32 recent jobs) without opening or updating the monitor side panel. Each summary includes resumable and, while active, last_activity_age_sec."""
     chat = optional_chat_id(ctx)
@@ -398,6 +417,7 @@ async def codex_list(ctx: Context) -> dict:
 
 
 @mcp.tool(annotations=IDEMPOTENT_WRITE)
+@_surface_tool_errors
 async def codex_settings(
     ctx: Context,
     settings: Annotated[
@@ -432,6 +452,7 @@ async def codex_settings(
 
 
 @mcp.tool(annotations=READ_ONLY)
+@_surface_tool_errors
 async def codex_models(
     ctx: Context,
     refresh: Annotated[
@@ -446,6 +467,7 @@ async def codex_models(
 
 
 @mcp.tool(annotations=READ_ONLY)
+@_surface_tool_errors
 async def codex_result(
     ctx: Context,
     job_id: Annotated[
@@ -507,6 +529,7 @@ async def codex_result(
 
 
 @mcp.tool(annotations=IDEMPOTENT_WRITE)
+@_surface_tool_errors
 async def codex_cancel(
     ctx: Context,
     job_id: Annotated[
@@ -522,6 +545,7 @@ async def codex_cancel(
 
 
 @mcp.tool(annotations=NON_IDEMPOTENT_WRITE)
+@_surface_tool_errors
 async def codex_steer(
     ctx: Context,
     job_id: Annotated[

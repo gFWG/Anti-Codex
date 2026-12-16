@@ -303,9 +303,11 @@ async def _open_thread(job, options):
                     with _observe_thread_metadata(codex) as meta:
                         if job.thread_id:
                             with observe_resume_usage(codex, job.thread_id) as replay:
-                                thread = await codex.thread_resume(job.thread_id, **thread_options)
+                                thread = await codex.thread_resume(job.thread_id, **thread_options, include_turns=False)
                         elif fork_thread_id:
-                            fork_opts = {**thread_options, "ephemeral": True} if ephemeral else thread_options
+                            fork_opts = {**thread_options, "include_turns": False}
+                            if ephemeral:
+                                fork_opts["ephemeral"] = True
                             with observe_resume_usage(codex, None) as replay:
                                 thread = await codex.thread_fork(fork_thread_id, **fork_opts)
                         else:

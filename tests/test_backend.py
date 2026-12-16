@@ -115,6 +115,7 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(job.output, "answer")
         self.assertEqual(job.files, [("old", "delete"), ("new", "add")])
         self.assertEqual(client.resumed, "previous")
+        self.assertIs(client.thread_options["include_turns"], False)
         self.assertEqual(client.thread_options["approval_mode"], backend.ApprovalMode.deny_all)
         self.assertEqual(client.turn_options["effort"], "high")
         self.assertTrue(client.closed)
@@ -576,6 +577,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(client.forked[0], "11111111-1111-4111-8111-111111111111")
         self.assertIs(client.forked[1]["ephemeral"], True)
+        self.assertIs(client.forked[1]["include_turns"], False)
         self.assertEqual(job.thread_id, "forked-thread-id")
         self.assertEqual((job.model, job.effort), ("gpt-6.3-astra", "high"))
         self.assertEqual(

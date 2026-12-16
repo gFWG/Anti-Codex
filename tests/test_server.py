@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from mcp.server.mcpserver.exceptions import ToolError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugin" / "worker"))
 from codex_worker import server
@@ -105,9 +106,9 @@ async def test_settings_patch_semantics_and_null_validation(isolated_manager, tm
     }
 
     # Explicit null on non-nullable integers is rejected.
-    with pytest.raises(ValueError, match="concurrency"):
+    with pytest.raises(ToolError, match="concurrency"):
         await server.codex_settings(ctx, server.SettingsInput.model_validate({"concurrency": None}))
-    with pytest.raises(ValueError, match="default_timeout_sec"):
+    with pytest.raises(ToolError, match="default_timeout_sec"):
         await server.codex_settings(ctx, server.SettingsInput.model_validate({"default_timeout_sec": None}))
 
 
@@ -273,9 +274,9 @@ async def test_codex_run_wait_sec_and_codex_result_single_or_batch(isolated_mana
     j2 = await server.codex_run(ctx, prompt="wait", cwd=str(tmp_path))
     await asyncio.sleep(0)
 
-    with pytest.raises(ValueError, match="exactly one"):
+    with pytest.raises(ToolError, match="exactly one"):
         await server.codex_result(ctx)
-    with pytest.raises(ValueError, match="exactly one"):
+    with pytest.raises(ToolError, match="exactly one"):
         await server.codex_result(ctx, job_id=j1["id"], job_ids=[j2["id"]])
 
     task = asyncio.create_task(server.codex_result(ctx, job_ids=[j1["id"], j2["id"]], wait_sec=5))
@@ -441,3 +442,40 @@ async def test_codex_settings_effective_defaults_and_codex_monitor_result(isolat
     assert "1 job(s), 0 active, concurrency 2" in monitor_res.content[0].text
     assert monitor_res.structured_content["concurrency"] == 2
     assert len(monitor_res.structured_content["jobs"]) == 1
+
+
+async def test_tool_validation_and_state_errors_are_not_masked_over_stdio(tmp_path):
+    import os
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    chat_meta = {"antigravity.google/conversation_id": "chat-errors"}
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "codex_worker.server"],
+        env={**os.environ, "PLUGIN_DATA": str(tmp_path)},
+    )
+    async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as session:
+        await session.initialize()
+
+        cases = [
+            ("codex_result", {}, "Specify exactly one of job_id or job_ids"),
+            ("codex_review", {"cwd": str(tmp_path), "target_type": "base_branch"}, "branch"),
+            (
+                "codex_run",
+                {
+                    "prompt": "hello",
+                    "cwd": str(tmp_path),
+                    "thread_id": "11111111-1111-4111-8111-111111111111",
+                    "fork_thread_id": "22222222-2222-4222-8222-222222222222",
+                },
+                "Cannot specify both thread_id and fork_thread_id",
+            ),
+            ("codex_steer", {"job_id": "missing", "instruction": "continue"}, "job not found"),
+            ("codex_settings", {"settings": {"concurrency": None}}, "concurrency"),
+        ]
+        for tool_name, args, expected_substring in cases:
+            res = await session.call_tool(tool_name, args, meta=chat_meta)
+            assert res.is_error is True, (tool_name, res)
+            assert res.structured_content is None, (tool_name, res)
+            assert res.content and expected_substring in res.content[0].text, (tool_name, res.content)

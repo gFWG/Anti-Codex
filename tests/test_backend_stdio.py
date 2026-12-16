@@ -47,7 +47,14 @@ def serve(scenario, work):
             result = {"userAgent": "stdio-test/0.175.0"}
         elif method in ("thread/start", "thread/resume", "thread/fork"):
             if method == "thread/fork":
+                if request["params"].get("ephemeral") and not request["params"].get("excludeTurns"):
+                    err = {"id": request["id"], "error": {"code": -32600, "message": "ephemeral paginated thread/fork requires `excludeTurns: true`"}}
+                    sys.stdout.write(json.dumps(err) + "\n")
+                    sys.stdout.flush()
+                    continue
                 thread["ephemeral"] = bool(request["params"].get("ephemeral", False))
+            if method in ("thread/resume", "thread/fork"):
+                assert request["params"].get("excludeTurns") is True, request["params"]
             result = {
                 "thread": thread, "model": "test-model", "modelProvider": "test", "cwd": str(work),
                 "reasoningEffort": "persistent",
@@ -287,13 +294,14 @@ async def test_reader_failure_recovers_and_releases_a_late_control_rpc(worker, t
             await asyncio.gather(late_steer, return_exceptions=True)
 
 
-@pytest.mark.parametrize("scenario", ["fork-usage"])
-async def test_stdio_fork_consumes_replay_and_completes(worker, tmp_path, scenario):
+@pytest.mark.parametrize(("scenario", "ephemeral"), [("fork-usage", False), ("fork-usage", True)])
+async def test_stdio_fork_consumes_replay_and_completes(worker, tmp_path, scenario, ephemeral):
     manager, children = worker
     source_thread = "44444444-4444-4444-8444-444444444444"
-    job = manager.submit("chat", cwd=str(tmp_path), prompt="fork check", fork_thread_id=source_thread)
+    job = manager.submit("chat", cwd=str(tmp_path), prompt="fork check", fork_thread_id=source_thread, ephemeral=ephemeral)
     detail = await manager.result("chat", job["id"], wait_sec=5)
     assert detail["status"] == "completed", detail
+    assert detail["ephemeral"] is ephemeral
     assert detail["thread_id"] == THREAD_ID
     assert detail["forked_from_thread_id"] == source_thread
     assert detail["token_usage"] == {"input_tokens": 30, "output_tokens": 8, "total_tokens": 38}
