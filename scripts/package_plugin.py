@@ -20,6 +20,8 @@ def build():
         )
     ]
     paths.extend((root / "worker/codex_worker").glob("*.py"))
+    if manifest.get("logo"):
+        paths.append(root / manifest["logo"])
     with TemporaryDirectory(dir=target.parent) as tmp:
         staged = Path(tmp) / target.name
         with ZipFile(staged, "w", compression=ZIP_DEFLATED) as archive:

@@ -2,6 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "codex-worker",
   "displayName": "Codex Worker",
+  "logo": "assets/logo.webp",
   "version": "0.4.1",
   "description": "在 Antigravity App 中将编程任务委派给本机 Codex，在聊天侧栏查看进度、文件变更和会话历史，或接续已有任务。",
   "suggestedPrompts": [
