@@ -1,13 +1,190 @@
-"""Stdio MCP tests for conversation_id handling across all server tools."""
+import asyncio
 import json
-import os
+from pathlib import Path
 import sys
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugin" / "worker"))
+from codex_worker import server
+from codex_worker.jobs import MAX_TIMEOUT_SEC, RESULT_DIFF_BYTES, Manager
+
+
+def make_ctx(chat: str = "chat-A"):
+    return SimpleNamespace(request_context=SimpleNamespace(meta={"antigravity.google/conversation_id": chat}))
+
+
+@pytest.fixture
+async def isolated_manager(monkeypatch):
+    gates = {}
+
+    async def runner(job):
+        job.status = "running"
+        if job.prompt == "wait":
+            gates[job.id] = asyncio.Event()
+            await gates[job.id].wait()
+        job.output = f"ran:{job.effort}"
+
+    mgr = Manager(runner)
+    monkeypatch.setattr(server, "manager", mgr)
+    try:
+        yield mgr, gates
+    finally:
+        await mgr.shutdown()
+
+
+async def test_effort_schema_allows_dynamic_values_and_persistent(isolated_manager, tmp_path):
+    tools = {tool.name: tool for tool in await server.mcp.list_tools()}
+    run_effort = tools["codex_run"].input_schema["properties"]["effort"]
+    assert "enum" not in json.dumps(run_effort)
+    settings_props = tools["codex_settings"].input_schema["$defs"]["SettingsInput"]["properties"]
+    assert "enum" not in json.dumps(settings_props["effort"])
+    assert settings_props["concurrency"]["type"] == "integer"
+    assert settings_props["default_timeout_sec"]["type"] == "integer"
+
+    ctx = make_ctx("chat-effort")
+    updated = await server.codex_settings(ctx, server.SettingsInput(effort="persistent"))
+    assert updated == {
+        "model": None,
+        "effort": "persistent",
+        "concurrency": 2,
+        "default_timeout_sec": MAX_TIMEOUT_SEC,
+    }
+    job = await server.codex_run(ctx, prompt="check", cwd=str(tmp_path), effort="future-tier")
+    assert job["effort"] == "future-tier"
+    detail = await server.codex_result(ctx, job["id"], wait_sec=1)
+    assert detail["status"] == "completed"
+    assert detail["output"] == "ran:future-tier"
+
+
+async def test_settings_patch_semantics_and_null_validation(isolated_manager):
+    ctx = make_ctx("chat-patch")
+    initial = await server.codex_settings(ctx, server.SettingsInput(
+        model="gpt-6.3-astra", effort="persistent", concurrency=4, default_timeout_sec=300,
+    ))
+    assert initial == {
+        "model": "gpt-6.3-astra",
+        "effort": "persistent",
+        "concurrency": 4,
+        "default_timeout_sec": 300,
+    }
+
+    # Partial update preserves untouched fields.
+    patched = await server.codex_settings(ctx, server.SettingsInput(concurrency=6))
+    assert patched == {
+        "model": "gpt-6.3-astra",
+        "effort": "persistent",
+        "concurrency": 6,
+        "default_timeout_sec": 300,
+    }
+
+    # Empty patch leaves everything unchanged.
+    assert await server.codex_settings(ctx, server.SettingsInput()) == patched
+
+    # Explicit null clears model without clearing effort/concurrency/timeout.
+    cleared = await server.codex_settings(ctx, server.SettingsInput.model_validate({"model": None}))
+    assert cleared == {
+        "model": None,
+        "effort": "persistent",
+        "concurrency": 6,
+        "default_timeout_sec": 300,
+    }
+
+    # Explicit null on non-nullable integers is rejected.
+    with pytest.raises(ValueError, match="concurrency"):
+        await server.codex_settings(ctx, server.SettingsInput.model_validate({"concurrency": None}))
+    with pytest.raises(ValueError, match="default_timeout_sec"):
+        await server.codex_settings(ctx, server.SettingsInput.model_validate({"default_timeout_sec": None}))
+
+
+async def test_tool_annotations_and_app_visibility():
+    tools = {tool.name: tool for tool in await server.mcp.list_tools()}
+    assert set(tools) == {
+        "codex_monitor", "codex_history", "codex_diff", "codex_run", "codex_list",
+        "codex_settings", "codex_models", "codex_result", "codex_cancel", "codex_steer",
+    }
+    expected = {
+        "codex_monitor": (True, False, True, False),
+        "codex_history": (True, False, True, False),
+        "codex_diff": (True, False, True, False),
+        "codex_models": (True, False, True, False),
+        "codex_result": (True, False, True, False),
+        "codex_list": (False, False, True, False),
+        "codex_settings": (False, False, True, False),
+        "codex_cancel": (False, False, True, False),
+        "codex_steer": (False, False, False, False),
+        "codex_run": (False, True, False, False),
+    }
+    for name, (ro, dest, idem, ow) in expected.items():
+        ann = tools[name].annotations
+        assert ann is not None, name
+        assert (ann.read_only_hint, ann.destructive_hint, ann.idempotent_hint, ann.open_world_hint) == (ro, dest, idem, ow), name
+    assert tools["codex_diff"].meta["ui"] == {
+        "resourceUri": "ui://codex-worker/monitor.html",
+        "visibility": ["app"],
+    }
+
+
+async def test_codex_result_and_codex_diff_filtering_and_bounds(isolated_manager, tmp_path):
+    mgr, gates = isolated_manager
+    ctx = make_ctx("chat-diff")
+    summary = await server.codex_run(ctx, prompt="wait", cwd=str(tmp_path), sandbox="workspace-write")
+    job = mgr.get_job("chat-diff", summary["id"])
+    await asyncio.sleep(0)
+
+    large_diff = (
+        "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1,2 @@\n line\n+added\n"
+        + ("+x" * 2000 + "\n") * 40
+        + "diff --git a/b.py b/b.py\n--- a/b.py\n+++ b/b.py\n@@ -1 +1 @@\n-old\n+new\n"
+    )
+    job.changed("a.py", "update")
+    job.changed("b.py", "update")
+    job.set_turn_diff(large_diff)
+    job.record_command("c1", command="pytest -q", status="completed", exit_code=0, duration_ms=1200, actions=["unknown"])
+    gates[job.id].set()
+    await mgr.result("chat-diff", job.id, 1)
+
+    default_res = await server.codex_result(ctx, job.id)
+    assert "events" not in default_res
+    assert "diff" not in default_res
+    assert "commands" not in default_res
+    assert default_res["has_diff"] is True
+    assert default_res["diff_bytes"] > RESULT_DIFF_BYTES
+    assert default_res["has_shell_commands"] is True
+    assert default_res["command_count"] == 1
+
+    full_res = await server.codex_result(ctx, job.id, include_diff=True, include_commands=True, include_events=True)
+    assert full_res["diff_truncated"] is True
+    assert len(full_res["diff"].encode("utf-8")) <= RESULT_DIFF_BYTES
+    assert full_res["commands"] == [{
+        "command": "pytest -q",
+        "status": "completed",
+        "exit_code": 0,
+        "duration_ms": 1200,
+        "actions": ["unknown"],
+    }]
+    assert full_res["commands_omitted"] == 0
+    assert full_res["events"]
+
+    # App-only codex_diff pagination + path filtering + chat isolation.
+    first_chunk = await server.codex_diff(ctx, job.id, offset=0, limit=100)
+    assert first_chunk.is_error is False
+    data1 = first_chunk.structured_content
+    assert len(data1["diff"]) == 100
+    assert data1["next_offset"] == 100
+
+    b_only = await server.codex_diff(ctx, job.id, path="b.py")
+    assert "+new" in b_only.structured_content["diff"]
+    assert "a.py" not in b_only.structured_content["diff"]
+
+    foreign = await server.codex_diff(make_ctx("chat-B"), job.id)
+    assert foreign.is_error is True
+
 
 EXPECTED_MISSING_MESSAGE = "Open Codex Worker in an Antigravity App conversation."
-EXPECTED_WAITING = {"limit": 2, "jobs": [], "waiting_for_conversation": True}
+EXPECTED_WAITING = {"concurrency": 2, "jobs": [], "waiting_for_conversation": True}
 
 
 def _parse_payload(result):
@@ -24,6 +201,10 @@ def _assert_missing_conversation(result):
 
 
 async def test_tools_handle_missing_or_blank_conversation_id_without_masked_errors(tmp_path):
+    import os
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
     params = StdioServerParameters(
         command=sys.executable,
         args=["-m", "codex_worker.server"],
@@ -48,13 +229,14 @@ async def test_tools_handle_missing_or_blank_conversation_id_without_masked_erro
         _assert_missing_conversation(await session.call_tool("codex_cancel", {"job_id": "missing"}))
         _assert_missing_conversation(await session.call_tool("codex_steer", {"job_id": "missing", "instruction": "continue"}))
         _assert_missing_conversation(await session.call_tool("codex_history", {"job_id": "missing"}))
+        _assert_missing_conversation(await session.call_tool("codex_diff", {"job_id": "missing"}))
         _assert_missing_conversation(await session.call_tool("codex_run", {"prompt": "hello", "cwd": str(tmp_path)}))
 
         chat_meta = {"antigravity.google/conversation_id": "chat-1"}
         bound_monitor = await session.call_tool("codex_monitor", {}, meta=chat_meta)
         assert bound_monitor.is_error is False
-        assert _parse_payload(bound_monitor) == {"limit": 2, "jobs": []}
+        assert _parse_payload(bound_monitor) == {"concurrency": 2, "jobs": []}
 
         bound_list = await session.call_tool("codex_list", {}, meta=chat_meta)
         assert bound_list.is_error is False
-        assert _parse_payload(bound_list) == {"limit": 2, "jobs": []}
+        assert _parse_payload(bound_list) == {"concurrency": 2, "jobs": []}

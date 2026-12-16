@@ -44,11 +44,19 @@ class Job:
     output = ""
     token_usage = None
     def __init__(self):
-        self.notes, self.files = [], []
+        self.notes, self.files, self.commands, self.file_diffs = [], [], [], []
+        self.turn_diff = None
     def note(self, value):
         self.notes.append(value)
     def changed(self, path, kind):
         self.files.append((path, kind))
+    def record_command(self, item_id, **entry):
+        self.commands.append((item_id, entry))
+    def set_turn_diff(self, diff):
+        self.turn_diff = diff
+    def record_file_diff(self, path, kind, diff):
+        if diff:
+            self.file_diffs.append((path, kind, diff))
 
 
 class Handle:
@@ -296,7 +304,9 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_safe_activity_and_final_precedence(self):
         job = Job()
-        command = item("commandExecution", status="failed", exit_code=2, command="private")
+        command = item("commandExecution", id="cmd1", status="failed", exit_code=2, duration_ms=1500,
+                       command="pytest -q\necho second line",
+                       command_actions=[NS(root=NS(type="unknown"))])
         events = [event("item/started", item=command), event("item/completed", item=command),
                   NS(method="error", payload=backend.UnknownNotification(params={"turnId": "turn"})),
                   event("item/completed", item=item("agentMessage", phase="final_answer", text="final")),
@@ -304,8 +314,81 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
                   event("turn/completed", turn=NS(id="turn", status="completed", error=None))]
         await self.run_with(job, Handle(events))
         self.assertEqual(job.output, "final")
-        self.assertIn("命令执行失败（退出码 2）", job.notes)
-        self.assertTrue(all("private" not in note for note in job.notes))
+        self.assertIn("正在执行命令：pytest -q …", job.notes)
+        self.assertIn("命令执行失败（退出码 2，1.5s）：pytest -q …", job.notes)
+        self.assertTrue(all("secret" not in note for note in job.notes))
+        self.assertEqual(job.commands[-1][1]["status"], "failed")
+        self.assertEqual(job.commands[-1][1]["exit_code"], 2)
+        self.assertEqual(job.commands[-1][1]["duration_ms"], 1500)
+
+    async def test_metadata_backfill_reroute_live_usage_and_diffs(self):
+        live_usages = []
+        handle = Handle([
+            event("turn/diff/updated", thread_id="actual-thread", turn_id="turn",
+                  diff="--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-a\n+b\n"),
+            event("model/rerouted", thread_id="actual-thread", turn_id="turn", to_model="gpt-6.3-astra"),
+            token_usage(25, 5),
+            event("item/completed", item=NS(root=item(
+                "fileChange", status="completed",
+                changes=[NS(path="app.py", kind=NS(root=NS(type="update", move_path=None)), diff="@@ -1 +1 @@\n-a\n+b\n")],
+            ))),
+            event("turn/completed", turn=NS(id="turn", status="completed", error=None)),
+        ])
+        orig_stream = handle.stream
+
+        async def observing_stream():
+            async for ev in orig_stream():
+                yield ev
+                live_usages.append(job.token_usage)
+
+        handle.stream = observing_stream
+        job = Job()
+        job.model = None
+        job.effort = None
+        client = Client(handle)
+        client._client = NS()
+
+        async def thread_start(**kwargs):
+            client.thread_options = kwargs
+            return NS(model="gpt-6-luna", reasoning_effort=NS(value="persistent"), thread=NS(id="actual-thread"))
+
+        client._client.thread_start = thread_start
+        async def api_thread_start(**kwargs):
+            await client._client.thread_start(**kwargs)
+            return client
+        client.thread_start = api_thread_start
+        self.client_type.return_value = client
+
+        await backend.run_job(job)
+        self.assertEqual(job.model, "gpt-6.3-astra")
+        self.assertEqual(job.effort, "persistent")
+        self.assertIn("模型已切换为 gpt-6.3-astra", job.notes)
+        self.assertIn("文件修改完成（1 个文件：app.py）", job.notes)
+        self.assertIn({"input_tokens": 25, "output_tokens": 5, "total_tokens": 30}, live_usages)
+        self.assertIn("+b", job.turn_diff)
+        self.assertEqual(job.file_diffs[0][0], "app.py")
+
+    async def test_resume_does_not_overwrite_explicit_effort(self):
+        job = Job()
+        job.thread_id = "prev-thread"
+        job.model = None
+        job.effort = "low"
+        client = Client(Handle([event("turn/completed", turn=NS(id="turn", status="completed", error=None))]))
+        client._client = NS()
+
+        async def thread_resume(thread_id, **kwargs):
+            return NS(model="gpt-6.3-astra", reasoning_effort=NS(value="persistent"), thread=NS(id=thread_id))
+
+        client._client.thread_resume = thread_resume
+        async def api_thread_resume(thread_id, **kwargs):
+            await client._client.thread_resume(thread_id, **kwargs)
+            return client
+        client.thread_resume = api_thread_resume
+        self.client_type.return_value = client
+
+        await backend.run_job(job)
+        self.assertEqual(job.model, "gpt-6.3-astra")
+        self.assertEqual(job.effort, "low")
 
     async def test_cancel_during_sdk_entry_waits_then_closes(self):
         job = Job()

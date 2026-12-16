@@ -41,14 +41,14 @@ async def test_eight_slots_and_lowering_concurrency_keep_running_jobs(tmp_path):
 
     manager = Manager(runner)
     try:
-        assert manager.list("chat", limit=8)["limit"] == 8
+        assert manager.list("chat", concurrency=8)["concurrency"] == 8
         jobs = [manager.submit("chat", prompt=str(index), title=f"Task {index}", cwd=str(tmp_path)) for index in range(9)]
         await asyncio.sleep(0)
         assert [job["status"] for job in manager.list("chat")["jobs"]] == ["running"] * 8 + ["queued"]
         for invalid in (0, 9, True, 2.5):
             with pytest.raises(ValueError, match="integer from 1 to 8"):
-                manager.list("chat", limit=invalid)
-        manager.configure("chat", model=None, effort=None, limit=1)
+                manager.list("chat", concurrency=invalid)
+        manager.configure("chat", model=None, effort=None, concurrency=1)
         assert len(manager.active) == 8
         gates["0"].set()
         assert (await manager.result("chat", jobs[0]["id"], 1))["status"] == "completed"
@@ -261,7 +261,7 @@ async def test_long_job_deadline_and_health_snapshot(tmp_path, monkeypatch):
         await gate.wait()
 
     manager = Manager(runner)
-    manager.list("chat", limit=1)
+    manager.list("chat", concurrency=1)
     try:
         first = manager.submit("chat", prompt="slow", cwd=str(tmp_path))
         second = manager.submit("chat", prompt="queued", cwd=str(tmp_path), timeout_sec=1)
@@ -359,3 +359,62 @@ async def test_symlink_cwd_resolved_before_runner(tmp_path):
     await m.result("a", job["id"], 1)
     assert seen == [str(target.resolve())]
     await m.shutdown()
+
+
+async def test_job_diff_stats_commands_and_non_completed_token_cleanup(tmp_path):
+    from codex_worker.jobs import MAX_COMMANDS
+
+    gate = asyncio.Event()
+
+    async def runner(job):
+        job.status = "running"
+        job.token_usage = {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
+        job.changed(str(tmp_path / "src/app.py"), "update")
+        job.set_turn_diff(
+            "diff --git a/src/app.py b/src/app.py\n"
+            "--- a/src/app.py\n"
+            "+++ b/src/app.py\n"
+            "@@ -1,2 +1,3 @@\n"
+            " keep\n"
+            "-old\n"
+            "+new1\n"
+            "+new2\n"
+        )
+        for i in range(MAX_COMMANDS + 3):
+            job.record_command(f"cmd-{i}", command=f"echo {i}", status="inProgress")
+            job.record_command(f"cmd-{i}", command=f"echo {i}", status="completed", exit_code=0, duration_ms=12)
+        await gate.wait()
+
+    m = Manager(runner)
+    job = m.submit("a", prompt="diff", cwd=str(tmp_path), sandbox="workspace-write")
+    await asyncio.sleep(0)
+    listed = m.list("a")["jobs"][0]
+    assert listed["token_usage"] == {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
+    gate.set()
+    detail = await m.result("a", job["id"], 1, include_diff=True, include_commands=True)
+    assert detail["files"] == [{"path": str(tmp_path / "src/app.py"), "kind": "update", "added": 2, "removed": 1}]
+    assert detail["has_diff"] is True and detail["diff_truncated"] is False
+    assert detail["has_shell_commands"] is True and detail["command_count"] == MAX_COMMANDS + 3
+    assert len(detail["commands"]) == MAX_COMMANDS and detail["commands_omitted"] == 3
+    assert detail["commands"][0]["command"] == "echo 3"
+    assert detail["commands"][-1]["status"] == "completed"
+
+    # Cancelled/failed jobs expose live token_usage while running and clear it on finish.
+    cancel_gate = asyncio.Event()
+
+    async def cancel_runner(j):
+        j.status = "running"
+        j.token_usage = {"input_tokens": 50, "output_tokens": 10, "total_tokens": 60}
+        cancel_gate.set()
+        await asyncio.Event().wait()
+
+    m2 = Manager(cancel_runner)
+    cjob = m2.submit("a", prompt="run", cwd=str(tmp_path))
+    await cancel_gate.wait()
+    assert (await m2.result("a", cjob["id"]))["token_usage"] == {
+        "input_tokens": 50, "output_tokens": 10, "total_tokens": 60,
+    }
+    await m2.cancel("a", cjob["id"])
+    assert (await m2.result("a", cjob["id"]))["token_usage"] is None
+    await m.shutdown()
+    await m2.shutdown()

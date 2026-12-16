@@ -213,6 +213,88 @@ function timeline(section, job) {
   section.append(list);
 }
 
+function appendDiffLines(code, text) {
+  if (!text) return;
+  const lines = text.split("\n");
+  if (lines.length && lines[lines.length - 1] === "") lines.pop();
+  const fragment = document.createDocumentFragment();
+  for (const line of lines) {
+    let cls = "diff-line";
+    if (line.startsWith("diff --git ") || line.startsWith("index ") || line.startsWith("+++ ") || line.startsWith("--- ")) {
+      cls += " meta";
+    } else if (line.startsWith("@@")) {
+      cls += " hunk";
+    } else if (line.startsWith("+")) {
+      cls += " add";
+    } else if (line.startsWith("-")) {
+      cls += " del";
+    }
+    fragment.append(node("span", cls, line || " "));
+  }
+  code.append(fragment);
+}
+
+function diffDisclosure(job) {
+  const details = document.createElement("details");
+  details.className = "diff-disclosure";
+  const summary = document.createElement("summary");
+  summary.textContent = "查看代码变更";
+  const body = node("div", "diff-body");
+  const status = node("p", "notice diff-notice");
+  const code = node("pre", "diff-code");
+  code.hidden = true;
+  const more = node("button", "history-control diff-more", "继续加载");
+  more.type = "button";
+  more.hidden = true;
+  body.append(status, code, more);
+  details.append(summary, body);
+
+  let nextOffset = 0;
+  let loaded = false;
+  let pending = false;
+
+  async function load(offset) {
+    if (pending || !connection.online) return;
+    const epoch = connection.epoch;
+    pending = true;
+    status.textContent = offset ? "正在加载更多变更…" : "正在读取代码变更…";
+    status.classList.remove("error");
+    more.disabled = true;
+    try {
+      const data = await call("codex_diff", { job_id: job.id, offset });
+      if (epoch !== connection.epoch) return;
+      if (offset === 0) code.replaceChildren();
+      appendDiffLines(code, data?.diff || "");
+      code.hidden = !code.childElementCount;
+      loaded = true;
+      nextOffset = data?.next_offset ?? null;
+      more.hidden = nextOffset == null;
+      more.textContent = "继续加载";
+      status.textContent = !code.childElementCount
+        ? "暂无可展示的代码变更。"
+        : data?.source_truncated ? "变更较长，已截断保留前 256 KiB。" : "";
+    } catch (error) {
+      if (epoch === connection.epoch) {
+        status.textContent = "读取代码变更失败。" + (error.message || String(error));
+        status.classList.add("error");
+        more.hidden = false;
+        more.textContent = "重试读取";
+      }
+    } finally {
+      if (epoch === connection.epoch) {
+        pending = false;
+        more.disabled = false;
+      }
+    }
+  }
+
+  details.ontoggle = () => {
+    if (details.open && !loaded && !pending) void load(0);
+  };
+  more.onclick = () => void load(nextOffset ?? 0);
+  return details;
+}
+
 function result(section, job, outputText) {
   if (outputText) {
     const output = node("div", "detail-section");
@@ -229,10 +311,22 @@ function result(section, job, outputText) {
     const list = node("ul", "files");
     for (const file of job.files) {
       const item = node("li");
-      item.append(node("code", "", file.path), node("span", "", file.kind));
+      const meta = node("span", "files-meta");
+      if (Number.isSafeInteger(file.added) && Number.isSafeInteger(file.removed)) {
+        const stats = node("span", "diff-stats");
+        stats.append(node("span", "diff-add", "+" + file.added), node("span", "diff-del", "-" + file.removed));
+        meta.append(stats);
+      }
+      meta.append(node("span", "file-kind", file.kind));
+      item.append(node("code", "", file.path), meta);
       list.append(item);
     }
     files.append(node("h3", "", "文件变更"), list);
+    if (job.has_diff) files.append(diffDisclosure(job));
+    section.append(files);
+  } else if (job.has_diff) {
+    const files = node("div", "detail-section");
+    files.append(node("h3", "", "代码变更"), diffDisclosure(job));
     section.append(files);
   }
 }
@@ -403,7 +497,7 @@ function renderHistory(card, job) {
   history.more.disabled = !!history.request || !connection.online;
   history.more.textContent = history.error ? history.nextPageFailed ? "重试加载更早消息" : "重试读取历史" : "加载更早消息";
   if (history.dirty) updateHistoryTurns(card);
-  const key = JSON.stringify([fallbackOutput, job.error, job.files, card.error]);
+  const key = JSON.stringify([fallbackOutput, job.error, job.files, job.has_diff, job.diff_bytes, card.error]);
   if (key !== history.resultKey) {
     history.resultKey = key;
     history.result.replaceChildren();
@@ -464,11 +558,11 @@ async function refreshHistory(card, { older = false, retry = false, reload = fal
   }
 }
 
-function runInfo(section, job, showUsage) {
+function runInfo(section, job, showUsage, active = false) {
   if (showUsage) {
     const usage = node("div", "detail-section usage");
     const header = node("div", "usage-head");
-    header.append(node("h3", "", "本次调用 Token 用量"));
+    header.append(node("h3", "", active ? "当前 Token 用量" : "本次调用 Token 用量"));
     usage.append(header);
     const tokens = job.token_usage;
     if (tokens && [tokens.input_tokens, tokens.output_tokens, tokens.total_tokens].every(value => Number.isSafeInteger(value) && value >= 0)) {
@@ -489,6 +583,7 @@ function runInfo(section, job, showUsage) {
   const rows = [
     ["模型", job.model ?? "跟随 Codex 配置"], ["推理强度", job.effort ?? "自动"],
     ["工作目录", job.cwd, true], ["沙箱", job.sandbox, true],
+    ["执行命令数", job.command_count ? String(job.command_count) : null],
     ["Thread ID", job.thread_id, true], ["Turn ID", job.turn_id, true],
     ["创建", dateAt(job.created_at)?.toLocaleString()], ["开始", dateAt(job.started_at)?.toLocaleString()],
     ["最近 Codex 事件", dateAt(job.last_native_event_at)?.toLocaleString()],
@@ -518,7 +613,8 @@ function renderDetail(card) {
     return;
   }
   part.replaceChildren();
-  if (card.tab === "info") runInfo(part, job, !!card.data && !activeStatuses.has(card.data.status));
+  const active = activeStatuses.has(job.status);
+  if (card.tab === "info") runInfo(part, job, !!card.data && (!active || job.token_usage != null), active);
   else if (card.error && !card.data) part.append(node("p", "notice error", card.error));
   else if (!card.data) part.append(node("p", "notice", "正在读取详情…"));
   else if (card.tab === "activity") timeline(part, job);
@@ -578,7 +674,7 @@ function renderTasks(data) {
 const connection = new PanelConnection(app, {
   visible: () => !document.hidden,
   wantsPoll: () => view === "tasks",
-  localTimeoutTools: ["codex_history"],
+  localTimeoutTools: ["codex_history", "codex_diff"],
   async readQueue() {
     const version = revision;
     const data = await call("codex_list");
@@ -694,7 +790,7 @@ async function readSettings() {
     $("custom-model").value = "";
     setModelOptions(settings.value.model);
     updateEfforts(settings.value.effort);
-    $("limit").value = String(settings.value.limit);
+    $("limit").value = String(settings.value.concurrency);
     $("default-timeout").value = String(settings.value.default_timeout_sec ?? 86400);
     updateConcurrencyLabel();
     updateTimeoutValidation();

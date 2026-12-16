@@ -9,9 +9,9 @@ import anyio
 from mcp.server import MCPServer
 from mcp.server.apps import Apps
 from mcp.server.mcpserver.context import Context
-from mcp.types import CallToolResult, TextContent
-from openai_codex.generated.v2_all import ReasoningEffort
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field
+from pydantic.json_schema import SkipJsonSchema
 
 from .backend import run_job
 from .catalog import ModelCatalog
@@ -21,15 +21,41 @@ from .jobs import DEFAULT_SETTINGS, MAX_CONCURRENCY, MAX_JOBS, MAX_TIMEOUT_SEC, 
 
 manager = Manager(run_job)
 catalog = ModelCatalog()
+EffortStr = Annotated[str, Field(min_length=1, max_length=100)]
+
+READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
+IDEMPOTENT_WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
+NON_IDEMPOTENT_WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
+EXEC_WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
+
+
+def _drop_default(schema: dict) -> None:
+    schema.pop("default", None)
 
 
 class SettingsInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    model: Annotated[str, Field(min_length=1, max_length=200)] | None
-    effort: ReasoningEffort | None
-    concurrency: Annotated[int, Field(ge=1, le=MAX_CONCURRENCY, strict=True)]
-    default_timeout_sec: Annotated[int, Field(ge=1, le=MAX_TIMEOUT_SEC, strict=True)] | None = None
+    model: Annotated[str, Field(min_length=1, max_length=200)] | None = Field(
+        default=None,
+        description="Default model ID for new threads. Omit to keep current; pass null to follow Codex config.",
+        json_schema_extra=_drop_default,
+    )
+    effort: EffortStr | None = Field(
+        default=None,
+        description="Default reasoning effort for new threads (for example from codex_models). Omit to keep current; pass null to follow Codex config.",
+        json_schema_extra=_drop_default,
+    )
+    concurrency: Annotated[int, Field(ge=1, le=MAX_CONCURRENCY, strict=True)] | SkipJsonSchema[None] = Field(
+        default=None,
+        description="Max concurrent jobs in this chat (1-8). Omit to keep current.",
+        json_schema_extra=_drop_default,
+    )
+    default_timeout_sec: Annotated[int, Field(ge=1, le=MAX_TIMEOUT_SEC, strict=True)] | SkipJsonSchema[None] = Field(
+        default=None,
+        description="Default hard timeout in seconds for new jobs (1-86400). Omit to keep current.",
+        json_schema_extra=_drop_default,
+    )
 
 
 MISSING_CONVERSATION_CODE = "missing_conversation_id"
@@ -58,7 +84,7 @@ def chat_id(ctx: Context) -> str:
 
 
 def waiting_queue_state() -> dict:
-    return {"limit": DEFAULT_SETTINGS.limit, "jobs": [], "waiting_for_conversation": True}
+    return {"concurrency": DEFAULT_SETTINGS.concurrency, "jobs": [], "waiting_for_conversation": True}
 
 
 def missing_conversation_result() -> CallToolResult:
@@ -89,9 +115,11 @@ bundle = resources.joinpath("panel.bundle.js").read_text(encoding="utf-8").repla
 apps.add_html_resource(uri, html.replace("<!--bundle-->", f"<script>{bundle}</script>"))
 
 
-@apps.tool(resource_uri=uri, meta={"com.google.antigravity/ui": {
-    "entrypoints": [{"type": "aux_pane", "title": "Codex Worker"}],
-}})
+@apps.tool(
+    resource_uri=uri,
+    meta={"com.google.antigravity/ui": {"entrypoints": [{"type": "aux_pane", "title": "Codex Worker"}]}},
+    annotations=READ_ONLY,
+)
 async def codex_monitor(ctx: Context) -> dict:
     """Open the task monitor for this Antigravity conversation."""
     chat = optional_chat_id(ctx)
@@ -100,7 +128,7 @@ async def codex_monitor(ctx: Context) -> dict:
     return manager.list(chat)
 
 
-@apps.tool(resource_uri=uri, visibility=["app"])
+@apps.tool(resource_uri=uri, visibility=["app"], annotations=READ_ONLY)
 async def codex_history(ctx: Context, job_id: str, cursor: Annotated[str, Field(max_length=4096)] | None = None) -> CallToolResult:
     """Read a page of this job's conversation up to its turn, or continue a long message."""
     try:
@@ -124,17 +152,50 @@ async def codex_history(ctx: Context, job_id: str, cursor: Annotated[str, Field(
     return CallToolResult(content=[TextContent(type="text", text=summary)], structured_content=data)
 
 
+@apps.tool(resource_uri=uri, visibility=["app"], annotations=READ_ONLY)
+async def codex_diff(
+    ctx: Context,
+    job_id: str,
+    path: Annotated[str, Field(min_length=1, max_length=1024)] | None = None,
+    offset: Annotated[int, Field(ge=0)] = 0,
+    limit: Annotated[int, Field(ge=1, le=262144)] = 65536,
+) -> CallToolResult:
+    """Read a chunk of a job's recorded unified diff for the monitor panel."""
+    try:
+        job = manager.get_job(chat_id(ctx).strip(), job_id)
+    except MissingConversationIdError:
+        return missing_conversation_result()
+    except ValueError as exc:
+        return CallToolResult(content=[TextContent(type="text", text=str(exc))], is_error=True)
+    full_diff, source_truncated, _ = job.get_diff(path=path)
+    chunk = full_diff[offset : offset + limit]
+    end = offset + len(chunk)
+    next_offset = end if end < len(full_diff) else None
+    summary = f"Loaded diff chunk ({len(chunk)} chars)." if full_diff else "No recorded diff for this job."
+    return CallToolResult(
+        content=[TextContent(type="text", text=summary)],
+        structured_content={
+            "diff": chunk,
+            "offset": offset,
+            "next_offset": next_offset,
+            "total_chars": len(full_diff),
+            "source_truncated": source_truncated,
+            "path": path,
+        },
+    )
+
+
 mcp = MCPServer("Codex Worker", lifespan=lifespan, extensions=[apps])
 
 
-@mcp.tool()
+@mcp.tool(annotations=EXEC_WRITE)
 async def codex_run(
     ctx: Context,
     prompt: Annotated[str, Field(min_length=1, max_length=100000)],
     cwd: Annotated[str, Field(description="Existing absolute working directory on this computer.")],
     title: str | None = None,
     model: str | None = None,
-    effort: ReasoningEffort | None = None,
+    effort: EffortStr | None = None,
     sandbox: Literal["read-only", "workspace-write"] = "read-only",
     timeout_sec: Annotated[int, Field(ge=1, le=MAX_TIMEOUT_SEC)] | None = None,
     thread_id: str | None = None,
@@ -149,12 +210,12 @@ async def codex_run(
         return missing_conversation_result()
     return manager.submit(
         chat, prompt=prompt, cwd=cwd, title=title, model=model,
-        effort=effort.value if effort else None, sandbox=sandbox, timeout_sec=timeout_sec,
+        effort=effort, sandbox=sandbox, timeout_sec=timeout_sec,
         thread_id=thread_id,
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=IDEMPOTENT_WRITE)
 async def codex_list(ctx: Context, concurrency: Annotated[int, Field(ge=1, le=MAX_CONCURRENCY, strict=True)] | None = None) -> dict:
     """List compact job summaries. Optionally set this chat's concurrency (default 2)."""
     chat = optional_chat_id(ctx)
@@ -162,22 +223,35 @@ async def codex_list(ctx: Context, concurrency: Annotated[int, Field(ge=1, le=MA
         if concurrency is None:
             return waiting_queue_state()
         return missing_conversation_result()
-    return manager.list(chat, limit=concurrency)
+    return manager.list(chat, concurrency=concurrency)
 
 
-@mcp.tool()
+@mcp.tool(annotations=IDEMPOTENT_WRITE)
 async def codex_settings(ctx: Context, settings: SettingsInput | None = None) -> dict:
-    """Read or replace this chat's defaults. Null model and effort delegate to Codex."""
+    """Read or partially update this chat's defaults. Omitted fields keep current values; null model or effort delegates to Codex."""
     chat = optional_chat_id(ctx)
     if chat is None:
         return missing_conversation_result()
     if settings is None:
         return manager.settings(chat)
-    return manager.configure(chat, model=settings.model, effort=settings.effort.value if settings.effort else None,
-                             limit=settings.concurrency, default_timeout_sec=settings.default_timeout_sec)
+    updates = {}
+    fields = settings.model_fields_set
+    if "model" in fields:
+        updates["model"] = settings.model
+    if "effort" in fields:
+        updates["effort"] = settings.effort
+    if "concurrency" in fields:
+        if settings.concurrency is None:
+            raise ValueError(f"concurrency must be an integer from 1 to {MAX_CONCURRENCY}")
+        updates["concurrency"] = settings.concurrency
+    if "default_timeout_sec" in fields:
+        if settings.default_timeout_sec is None:
+            raise ValueError(f"default_timeout_sec must be an integer from 1 to {MAX_TIMEOUT_SEC}")
+        updates["default_timeout_sec"] = settings.default_timeout_sec
+    return manager.configure(chat, **updates)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def codex_models(ctx: Context, refresh: bool = True) -> dict:
     """Fetch the visible Codex model catalog, or read the cached catalog with refresh=false."""
     if optional_chat_id(ctx) is None:
@@ -185,21 +259,32 @@ async def codex_models(ctx: Context, refresh: bool = True) -> dict:
     return await catalog.get(refresh=refresh)
 
 
-@mcp.tool()
-async def codex_result(ctx: Context, job_id: str,
-                       wait_sec: Annotated[float, Field(ge=0, le=60)] = 0,
-                       include_events: bool = False) -> dict:
-    """Read a job's output, error and changed files. Optionally wait for completion or include recent events."""
+@mcp.tool(annotations=READ_ONLY)
+async def codex_result(
+    ctx: Context,
+    job_id: str,
+    wait_sec: Annotated[float, Field(ge=0, le=60)] = 0,
+    include_events: bool = False,
+    include_diff: bool = False,
+    include_commands: bool = False,
+) -> dict:
+    """Read a job's output, error, changed files, and live/final token usage.
+    Optionally wait for completion, or include recent events, bounded native unified diff,
+    or command execution summaries."""
     chat = optional_chat_id(ctx)
     if chat is None:
         return missing_conversation_result()
-    result = await manager.result(chat, job_id, wait_sec)
-    if not include_events:
-        result.pop("events", None)
-    return result
+    return await manager.result(
+        chat,
+        job_id,
+        wait_sec,
+        include_events=include_events,
+        include_diff=include_diff,
+        include_commands=include_commands,
+    )
 
 
-@mcp.tool()
+@mcp.tool(annotations=IDEMPOTENT_WRITE)
 async def codex_cancel(ctx: Context, job_id: str) -> dict:
     """Remove a queued job or interrupt a running job in this conversation."""
     chat = optional_chat_id(ctx)
@@ -208,7 +293,7 @@ async def codex_cancel(ctx: Context, job_id: str) -> dict:
     return await manager.cancel(chat, job_id)
 
 
-@mcp.tool()
+@mcp.tool(annotations=NON_IDEMPOTENT_WRITE)
 async def codex_steer(ctx: Context, job_id: str, instruction: str) -> dict:
     """Send an additional instruction to a running Codex turn."""
     chat = optional_chat_id(ctx)

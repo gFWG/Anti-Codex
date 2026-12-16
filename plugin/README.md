@@ -27,20 +27,21 @@ agy plugin list
 
 模型和推理强度的默认值用于新会话任务。调用方可以显式指定参数。恢复已有 Thread 时，省略模型和推理强度会沿用原生会话设置。并发可设为 1–8，调低时正在运行的任务可以继续。Worker 重启会清空聊天设置。
 
-「历史」显示所选任务对应的 Codex 会话中截至该任务的可读轮次，可向前翻页。长消息默认折叠。「运行信息」在 Codex 上报且 Worker 能确认属于本次任务时显示输入、输出和合计 Token。
+「历史」显示所选任务对应的 Codex 会话中截至该任务的可读轮次，可向前翻页，长消息默认折叠；下方显示文件变更行数统计与可折叠的代码变更预览（按需读取）。「运行信息」在任务运行中实时展示当前已上报的 Token 用量，完成后保留本次调用的输入、输出和合计 Token，并展示执行命令数及自动回填的实际模型与推理强度。
 
 ## 工具和任务行为
 
 | 工具 | 用法 |
 | --- | --- |
-| `codex_run` | 传入指令及已存在的绝对工作目录，立即获得 Job ID。可指定标题、模型、推理强度、权限和超时。传入原生 `thread_id` 可继续上一次会话。 |
-| `codex_list` | 查看本聊天的任务摘要，可传入 `concurrency` 调整并发数。 |
-| `codex_result` | 读取输出、错误、文件变更和可用的本次 Token 用量。`wait_sec` 可等待最多 60 秒，`include_events` 可附上近期活动。 |
+| `codex_run` | 传入指令及已存在的绝对工作目录，立即获得 Job ID。可指定标题、模型、任意模型支持的推理强度（如 `persistent`）、权限和超时。传入原生 `thread_id` 可继续上一次会话。 |
+| `codex_list` | 查看本聊天的任务摘要（含实时 `token_usage`），返回 `concurrency` 与 `jobs`，可传入 `concurrency` 调整并发数。 |
+| `codex_result` | 读取输出、错误、文件变更（含增删行数）、`has_diff`、`has_shell_commands`、`command_count` 及 Token 用量。`wait_sec` 可等待最多 60 秒，`include_events`、`include_diff`、`include_commands` 可按需附上近期活动、原生 Diff 摘要与命令执行记录。 |
 | `codex_history` | 供侧栏分页读取当前 Job 对应的会话历史。 |
+| `codex_diff` | 供侧栏按需分块读取当前 Job 记录的 unified diff 预览。 |
 | `codex_cancel` | 取消排队任务，或中断正在运行的原生 Turn。 |
 | `codex_steer` | 给正在运行的 Turn 追加指令。若 30 秒内未收到确认，可查看原任务的活动；同一时间只发送一条待确认的指令。 |
 | `codex_monitor` | 打开当前聊天的侧栏。任务页约每 5 秒从 Worker 内存读取快照，轮询不调用模型。 |
-| `codex_settings` | 读取当前聊天的默认值。传入 `settings` 对象可同时保存 `model`、`effort`、`concurrency` 和 `default_timeout_sec`，模型和推理强度可用 `null` 交由 Codex 决定。 |
+| `codex_settings` | 读取当前聊天的默认值。传入 `settings` 对象支持部分更新（省略的字段保持不变）：可单独或组合更新 `model`、`effort`、`concurrency` 和 `default_timeout_sec`，`model` 和 `effort` 可传 `null` 交由 Codex 决定。 |
 | `codex_models` | 通过本机选用的 Codex 运行时刷新模型目录。传入 `refresh: false` 只读本次运行的目录缓存。 |
 
 默认权限为 `read-only`，编辑需显式选择 `workspace-write`。Worker 使用 Codex 的原生沙箱并拒绝提权请求。

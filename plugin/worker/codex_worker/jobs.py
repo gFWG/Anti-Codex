@@ -15,10 +15,101 @@ MAX_CHAT_JOBS = 32
 MAX_CHATS = 128
 MAX_EVENTS = 100
 MAX_FILES = 100
+MAX_COMMANDS = 50
+MAX_DIFF_BYTES = 256 * 1024
+RESULT_DIFF_BYTES = 128 * 1024
 MAX_OUTPUT = 100_000
 MAX_TIMEOUT_SEC = 86400
 MAX_CONCURRENCY = 8
 STEER_ACK_TIMEOUT = 30
+_UNSET = object()
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> tuple[str, bool]:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text, False
+    sliced = encoded[:max_bytes].decode("utf-8", errors="ignore")
+    newline = sliced.rfind("\n")
+    if newline >= len(sliced) // 2:
+        sliced = sliced[: newline + 1]
+    return sliced, True
+
+
+def _count_diff_lines(diff: str) -> tuple[int, int]:
+    added = 0
+    removed = 0
+    lines = diff.splitlines()
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if line.startswith("--- ") and index + 1 < len(lines) and lines[index + 1].startswith("+++ "):
+            index += 2
+            continue
+        if line.startswith(("diff --git ", "index ", "@@ ", "\\ ")):
+            index += 1
+            continue
+        if line.startswith("+"):
+            added += 1
+        elif line.startswith("-"):
+            removed += 1
+        index += 1
+    return added, removed
+
+
+def _norm_diff_path(path: str) -> str:
+    cleaned = path.strip().strip('"').replace("\\", "/")
+    if cleaned.startswith(("a/", "b/")):
+        cleaned = cleaned[2:]
+    if cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned
+
+
+def _split_diff_sections(diff: str) -> list[tuple[str | None, str]]:
+    lines = diff.splitlines(keepends=True)
+    if not lines:
+        return []
+    starts = [i for i, line in enumerate(lines) if line.startswith("diff --git ")]
+    if not starts:
+        starts = [
+            i for i in range(len(lines) - 1)
+            if lines[i].startswith("--- ") and lines[i + 1].startswith("+++ ")
+        ]
+    if not starts:
+        return [(None, diff)]
+    sections = []
+    for pos, start in enumerate(starts):
+        end = starts[pos + 1] if pos + 1 < len(starts) else len(lines)
+        chunk = "".join(lines[start:end])
+        path = None
+        for line in lines[start:end]:
+            if line.startswith("+++ "):
+                candidate = line[4:].strip()
+                if candidate != "/dev/null":
+                    path = _norm_diff_path(candidate)
+                break
+        if path is None:
+            for line in lines[start:end]:
+                if line.startswith("--- "):
+                    candidate = line[4:].strip()
+                    if candidate != "/dev/null":
+                        path = _norm_diff_path(candidate)
+                    break
+        if path is None and lines[start].startswith("diff --git "):
+            parts = lines[start].strip().split()
+            if len(parts) >= 4:
+                path = _norm_diff_path(parts[-1])
+        sections.append((path, chunk))
+    return sections
+
+
+def _paths_match(section_path: str, target_path: str) -> bool:
+    left = _norm_diff_path(section_path)
+    right = _norm_diff_path(target_path)
+    if not left or not right:
+        return False
+    return left == right or right.endswith("/" + left) or left.endswith("/" + right)
 
 
 def _text(value, name, maximum, required=False):
@@ -76,8 +167,17 @@ class Job:
     error: str | None = None
     events: list = field(default_factory=list)
     files: list = field(default_factory=list)
+    commands: list = field(default_factory=list)
     events_omitted: int = 0
     files_omitted: int = 0
+    commands_omitted: int = 0
+    has_shell_commands: bool = False
+    turn_diff: str | None = field(default=None, repr=False)
+    turn_diff_truncated: bool = False
+    file_diffs: list = field(default_factory=list, repr=False)
+    file_diffs_bytes: int = field(default=0, repr=False)
+    file_diffs_truncated: bool = False
+    _command_index: dict[str, int] = field(default_factory=dict, repr=False)
     created_at: float = field(default_factory=time.time)
     started_at: float | None = None
     ended_at: float | None = None
@@ -113,6 +213,116 @@ class Job:
             return
         self.files.append(item)
 
+    def record_command(self, item_id, *, command, status, exit_code=None, duration_ms=None, actions=None):
+        self.has_shell_commands = True
+        entry = {
+            "command": str(command or "")[:240],
+            "status": str(status or "completed")[:50],
+            "exit_code": exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None,
+            "duration_ms": duration_ms if isinstance(duration_ms, int) and not isinstance(duration_ms, bool) else None,
+            "actions": [str(action)[:40] for action in (actions or ()) if action],
+        }
+        key = str(item_id) if item_id else None
+        if key and key in self._command_index:
+            self.commands[self._command_index[key]] = entry
+            return
+        if len(self.commands) >= MAX_COMMANDS:
+            del self.commands[0]
+            self.commands_omitted += 1
+            self._command_index = {
+                cmd_id: idx - 1
+                for cmd_id, idx in self._command_index.items()
+                if idx > 0
+            }
+        self.commands.append(entry)
+        if key:
+            self._command_index[key] = len(self.commands) - 1
+
+    def set_turn_diff(self, diff: str | None):
+        if not isinstance(diff, str) or not diff:
+            self.turn_diff = None
+            self.turn_diff_truncated = False
+            return
+        self.turn_diff, self.turn_diff_truncated = _truncate_utf8(diff, MAX_DIFF_BYTES)
+
+    def record_file_diff(self, path: str, kind: str, diff: str | None):
+        if not isinstance(diff, str) or not diff:
+            return
+        remaining = MAX_DIFF_BYTES - self.file_diffs_bytes
+        if remaining <= 0:
+            self.file_diffs_truncated = True
+            return
+        piece, truncated = _truncate_utf8(diff, remaining)
+        if truncated:
+            self.file_diffs_truncated = True
+        if not piece:
+            return
+        self.file_diffs.append({"path": str(path)[:1024], "kind": str(kind)[:100], "diff": piece})
+        self.file_diffs_bytes += len(piece.encode("utf-8"))
+
+    def get_diff(self, path: str | None = None, max_bytes: int | None = None) -> tuple[str, bool, int]:
+        if path is not None:
+            parts = []
+            for entry in self.file_diffs:
+                if _paths_match(entry["path"], path):
+                    chunk = entry["diff"]
+                    if not chunk.lstrip().startswith(("diff --git ", "--- ")):
+                        chunk = f"--- {entry['path']} ({entry['kind']})\n{chunk}"
+                    parts.append(chunk)
+            text = "\n".join(parts)
+            if not text and self.turn_diff:
+                matched = [
+                    section for sec_path, section in _split_diff_sections(self.turn_diff)
+                    if sec_path and _paths_match(sec_path, path)
+                ]
+                text = "".join(matched)
+            truncated = bool(text) and (self.file_diffs_truncated or self.turn_diff_truncated)
+        elif self.turn_diff:
+            text, truncated = self.turn_diff, self.turn_diff_truncated
+        elif self.file_diffs:
+            parts = []
+            for entry in self.file_diffs:
+                chunk = entry["diff"]
+                if not chunk.lstrip().startswith(("diff --git ", "--- ")):
+                    chunk = f"--- {entry['path']} ({entry['kind']})\n{chunk}"
+                parts.append(chunk)
+            text = "\n".join(parts)
+            truncated = self.file_diffs_truncated
+        else:
+            return "", False, 0
+
+        if not text:
+            return "", False, 0
+        total_bytes = len(text.encode("utf-8"))
+        if max_bytes is not None and total_bytes > max_bytes:
+            text, _ = _truncate_utf8(text, max_bytes)
+            truncated = True
+        return text, truncated, total_bytes
+
+    def _files_with_stats(self) -> list[dict]:
+        stats: list[tuple[str, int, int]] = []
+        if self.turn_diff:
+            for sec_path, section in _split_diff_sections(self.turn_diff):
+                if sec_path:
+                    added, removed = _count_diff_lines(section)
+                    stats.append((sec_path, added, removed))
+        if not stats and self.file_diffs:
+            by_path: dict[str, list[int]] = {}
+            for entry in self.file_diffs:
+                added, removed = _count_diff_lines(entry["diff"])
+                counts = by_path.setdefault(entry["path"], [0, 0])
+                counts[0] += added
+                counts[1] += removed
+            stats = [(path, counts[0], counts[1]) for path, counts in by_path.items()]
+        enriched = []
+        for item in self.files:
+            copy = dict(item)
+            matched = next(((a, r) for sec_path, a, r in stats if _paths_match(sec_path, item["path"])), None)
+            if matched is not None:
+                copy["added"], copy["removed"] = matched
+            enriched.append(copy)
+        return enriched
+
     def conflicts_with(self, other):
         if self.thread_id and other.thread_id and self.thread_id == _thread_id(other.thread_id):
             return True
@@ -120,6 +330,8 @@ class Job:
 
     def finish(self):
         self.note(TERMINAL_MESSAGES.get(self.status, self.status))
+        if self.status != "completed":
+            self.token_usage = None
         self.prompt = ""
         self.turn = None
         self.health = "normal"
@@ -134,6 +346,7 @@ class Job:
             "last_event_at", "activity", "health", "last_native_event_at", "last_probe_at",
         )
         result = {name: getattr(self, name) for name in fields}
+        result["token_usage"] = self.token_usage
         result["elapsed_sec"] = max(0, end - self.started_at) if self.started_at else 0
         return result
 
@@ -141,11 +354,16 @@ class Job:
         output = str(self.output)
         if len(output) > MAX_OUTPUT:
             output = output[:MAX_OUTPUT] + "\n[output truncated]"
+        _, _, diff_bytes = self.get_diff()
         return self.summary() | {
             "output": output, "token_usage": self.token_usage,
             "error": self.error, "events": list(self.events),
-            "files": list(self.files), "events_omitted": self.events_omitted,
+            "files": self._files_with_stats(), "events_omitted": self.events_omitted,
             "files_omitted": self.files_omitted,
+            "has_diff": diff_bytes > 0,
+            "diff_bytes": diff_bytes,
+            "has_shell_commands": self.has_shell_commands,
+            "command_count": len(self.commands) + self.commands_omitted,
         }
 
 
@@ -153,7 +371,7 @@ class Job:
 class ChatSettings:
     model: str | None = None
     effort: str | None = None
-    limit: int = 2
+    concurrency: int = 2
     default_timeout_sec: int = MAX_TIMEOUT_SEC
 
 
@@ -239,9 +457,9 @@ class Manager:
         return job.summary()
 
     def _save_settings(self, chat, settings):
-        limit = settings.limit
-        if type(limit) is not int or not 1 <= limit <= MAX_CONCURRENCY:
-            raise ValueError(f"limit must be an integer from 1 to {MAX_CONCURRENCY}")
+        concurrency = settings.concurrency
+        if type(concurrency) is not int or not 1 <= concurrency <= MAX_CONCURRENCY:
+            raise ValueError(f"concurrency must be an integer from 1 to {MAX_CONCURRENCY}")
         timeout_sec = settings.default_timeout_sec
         if type(timeout_sec) is not int or not 1 <= timeout_sec <= MAX_TIMEOUT_SEC:
             raise ValueError(f"default_timeout_sec must be an integer from 1 to {MAX_TIMEOUT_SEC}")
@@ -253,23 +471,25 @@ class Manager:
         chat = self._chat(chat)
         return asdict(self.preferences.get(chat, DEFAULT_SETTINGS))
 
-    def configure(self, chat, *, model, effort, limit, default_timeout_sec=None):
+    def configure(self, chat, *, model=_UNSET, effort=_UNSET, concurrency=_UNSET, default_timeout_sec=_UNSET):
         chat = self._chat(chat)
         previous = self.preferences.get(chat, DEFAULT_SETTINGS)
         settings = ChatSettings(
-            model=_text(model, "model", 200), effort=_text(effort, "effort", 100), limit=limit,
-            default_timeout_sec=previous.default_timeout_sec if default_timeout_sec is None else default_timeout_sec,
+            model=previous.model if model is _UNSET else _text(model, "model", 200),
+            effort=previous.effort if effort is _UNSET else _text(effort, "effort", 100),
+            concurrency=previous.concurrency if concurrency is _UNSET else concurrency,
+            default_timeout_sec=previous.default_timeout_sec if default_timeout_sec is _UNSET else default_timeout_sec,
         )
         self._save_settings(chat, settings)
         return asdict(settings)
 
-    def list(self, chat, limit=None):
+    def list(self, chat, concurrency=None):
         chat = self._chat(chat)
         settings = self.preferences.get(chat, DEFAULT_SETTINGS)
-        if limit is not None:
-            settings = replace(settings, limit=limit)
+        if concurrency is not None:
+            settings = replace(settings, concurrency=concurrency)
             self._save_settings(chat, settings)
-        return {"limit": settings.limit, "jobs": [j.summary() for j in self.queues.get(chat, [])]}
+        return {"concurrency": settings.concurrency, "jobs": [j.summary() for j in self.queues.get(chat, [])]}
 
     def _schedule(self):
         if self.closed:
@@ -281,7 +501,7 @@ class Manager:
         )
         blockers = self.active.copy()
         for job in queued:
-            if counts[job.chat] >= self.preferences.get(job.chat, DEFAULT_SETTINGS).limit:
+            if counts[job.chat] >= self.preferences.get(job.chat, DEFAULT_SETTINGS).concurrency:
                 continue
             # Older blocked writers go first across chats; readers may pass them.
             blocked = any(job.conflicts_with(other) for other in blockers)
@@ -338,7 +558,16 @@ class Manager:
             job.finish()
             self._schedule()
 
-    async def result(self, chat, job_id, wait_sec=0):
+    async def result(
+        self,
+        chat,
+        job_id,
+        wait_sec=0,
+        *,
+        include_events=True,
+        include_diff=False,
+        include_commands=False,
+    ):
         job = self.get_job(chat, job_id)
         if isinstance(wait_sec, bool) or not isinstance(wait_sec, (int, float)) or not 0 <= wait_sec <= 60:
             raise ValueError("wait_sec must be between 0 and 60")
@@ -347,7 +576,17 @@ class Manager:
                 await asyncio.wait_for(job.done.wait(), wait_sec)
             except TimeoutError:
                 pass
-        return job.detail()
+        detail = job.detail()
+        if not include_events:
+            detail.pop("events", None)
+        if include_commands:
+            detail["commands"] = list(job.commands)
+            detail["commands_omitted"] = job.commands_omitted
+        if include_diff:
+            diff_text, diff_truncated, _ = job.get_diff(max_bytes=RESULT_DIFF_BYTES)
+            detail["diff"] = diff_text
+            detail["diff_truncated"] = diff_truncated
+        return detail
 
     async def cancel(self, chat, job_id):
         job = self.get_job(chat, job_id)

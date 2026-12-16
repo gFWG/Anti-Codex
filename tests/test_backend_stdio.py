@@ -47,7 +47,8 @@ def serve(scenario, work):
             result = {"userAgent": "stdio-test/0.175.0"}
         elif method in ("thread/start", "thread/resume"):
             result = {
-                "thread": thread, "model": "test", "modelProvider": "test", "cwd": str(work),
+                "thread": thread, "model": "test-model", "modelProvider": "test", "cwd": str(work),
+                "reasoningEffort": "persistent",
                 "approvalPolicy": "never", "approvalsReviewer": "user", "sandbox": {"type": "readOnly"},
             }
             if method == "thread/resume" and scenario == "resume-usage":
@@ -77,7 +78,16 @@ def serve(scenario, work):
             if request["params"].get("includeTurns"):
                 # An older runtime may label incomplete reconstructed history as completed.
                 item = {"id": "final", "type": "agentMessage", "phase": "final_answer", "text": "restored"}
-                turn.update(status="completed", items=[item])
+                fchange = {
+                    "id": "fc1", "type": "fileChange", "status": "completed",
+                    "changes": [{"path": "note.txt", "kind": {"type": "update"}, "diff": "@@ -1 +1 @@\n-a\n+b\n"}],
+                }
+                cmd = {
+                    "id": "cmd1", "type": "commandExecution", "status": "completed",
+                    "command": "pytest -q", "commandActions": [], "cwd": str(work),
+                    "exitCode": 0, "durationMs": 42,
+                }
+                turn.update(status="completed", items=[fchange, cmd, item])
                 if scenario in {"recorded", "malformed"}:
                     turn["completedAt"] = 2
                 thread.update(status={"type": "idle"}, turns=[turn])
@@ -162,12 +172,16 @@ async def test_transport_recovery_never_repeats_a_turn(worker, tmp_path, scenari
         assert len(children) == 1 and children[0].poll() is None
         await asyncio.wait_for(manager.cancel("chat", job["id"]), 5)
 
-    detail = await manager.result("chat", job["id"], wait_sec=5)
+    detail = await manager.result("chat", job["id"], wait_sec=5, include_diff=True, include_commands=True)
     assert detail["status"] == expected, detail
     assert detail["thread_id"] == THREAD_ID
+    assert detail["model"] == "test-model"
+    assert detail["effort"] == "persistent"
     assert detail["turn_id"] == (None if scenario in {"lost-ack", "silent-start"} else TURN_ID)
     if expected == "completed":
         assert detail["output"] == "restored"
+        assert "+b" in detail["diff"]
+        assert detail["commands"][0]["command"] == "pytest -q"
     assert detail["token_usage"] is None
     calls = (tmp_path / "requests.txt").read_text(encoding="utf-8").splitlines()
     assert calls.count("turn/start") == 1
