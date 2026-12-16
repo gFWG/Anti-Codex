@@ -32,6 +32,7 @@ async def smoke(root, data, work, discovery_only=False):
         ui = html.contents[0].text
         assert len(ui.encode("utf-8")) < 10 * 1024 * 1024
         assert all(tool in ui for tool in ("codex_result", "codex_settings", "codex_models", "codex_history"))
+        assert "waiting_for_conversation" in ui and "missing_conversation_id" in ui
         assert "<!--bundle-->" not in ui and "codex://threads/" not in ui
 
         async def call(name, args=None, chat="A"):
@@ -56,6 +57,17 @@ async def smoke(root, data, work, discovery_only=False):
                     return
                 await asyncio.sleep(0.3)
             raise AssertionError(f"No running command observed for {job['id']}")
+
+        for unbound_tool in ("codex_monitor", "codex_list"):
+            unbound = await session.call_tool(unbound_tool, {})
+            assert not unbound.is_error, unbound.content
+            unbound_data = unbound.structured_content or json.loads(unbound.content[0].text)
+            assert unbound_data.get("result", unbound_data) == {
+                "limit": 2, "jobs": [], "waiting_for_conversation": True,
+            }
+        unbound_settings = await session.call_tool("codex_settings", {})
+        assert unbound_settings.is_error
+        assert unbound_settings.structured_content == {"code": "missing_conversation_id"}
 
         assert (await call("codex_monitor"))["limit"] == 2
         initial = {"model": None, "effort": None, "limit": 2, "default_timeout_sec": 86400}

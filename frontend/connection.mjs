@@ -6,6 +6,7 @@ export class PanelConnection {
     Object.assign(this, { app, readQueue, onState, onSync, visible, wantsPoll, localTimeoutTools });
     this.epoch = 0;
     this.online = false;
+    this.waiting = false;
     this.linked = false;
     this.failures = 0;
     this.inflight = new Set();
@@ -48,13 +49,28 @@ export class PanelConnection {
     }
   }
 
+  enterWaiting() {
+    const changed = !this.waiting || this.online || this.failures > 0;
+    if (this.online) {
+      this.epoch++;
+      this.busy = false;
+      this.again = false;
+    }
+    this.online = false;
+    this.waiting = true;
+    this.failures = 0;
+    if (changed) this.onState("", false, true);
+    if (!this.busy) this.schedule();
+  }
+
   offline(error) {
     this.epoch++;
     this.online = false;
+    this.waiting = false;
     this.busy = false;
     this.again = false;
     this.failures++;
-    this.onState(error.message || String(error), this.failures > retryDelays.length);
+    this.onState(error.message || String(error), this.failures > retryDelays.length, false);
     this.schedule();
   }
 
@@ -62,7 +78,7 @@ export class PanelConnection {
     clearTimeout(this.timer);
     if (this.disposed || !this.visible() || this.busy) return;
     if (this.failures > retryDelays.length) return;
-    if (this.failures || (this.online && this.wantsPoll())) {
+    if (this.failures || ((this.online || this.waiting) && this.wantsPoll())) {
       this.timer = setTimeout(() => this.sync(), this.failures ? retryDelays[this.failures - 1] : 5000);
     }
   }
@@ -74,7 +90,8 @@ export class PanelConnection {
   retry() {
     if (this.busy || this.disposed || this.failures <= retryDelays.length) return;
     this.failures = 0;
-    this.onState("正在重新连接…", false);
+    this.waiting = false;
+    this.onState("正在重新连接…", false, false);
     if (this.linked) {
       this.linked = false;
       this.closing = this.app.close();
@@ -100,14 +117,22 @@ export class PanelConnection {
         if (epoch !== this.epoch) return;
         this.linked = true;
       }
-      await this.readQueue();
+      const state = await this.readQueue();
       if (epoch !== this.epoch) return;
+      if (state?.waiting) {
+        this.enterWaiting();
+        return;
+      }
+      this.waiting = false;
       this.online = true;
       this.failures = 0;
-      if (recovering) this.onState("", false);
+      if (recovering) this.onState("", false, false);
       await this.onSync(recovering);
     } catch (error) {
-      if (epoch === this.epoch && this.visible()) this.offline(error);
+      if (epoch === this.epoch && this.visible()) {
+        if (error?.code === "missing_conversation_id") this.enterWaiting();
+        else this.offline(error);
+      }
     } finally {
       if (epoch === this.epoch) {
         this.busy = false;

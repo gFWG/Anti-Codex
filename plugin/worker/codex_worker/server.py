@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .backend import run_job
 from .catalog import ModelCatalog
 from .history import HistoryCursorExpired, read_history
-from .jobs import MAX_CONCURRENCY, MAX_JOBS, MAX_TIMEOUT_SEC, Manager
+from .jobs import DEFAULT_SETTINGS, MAX_CONCURRENCY, MAX_JOBS, MAX_TIMEOUT_SEC, Manager
 
 
 manager = Manager(run_job)
@@ -32,14 +32,41 @@ class SettingsInput(BaseModel):
     default_timeout_sec: Annotated[int, Field(ge=1, le=MAX_TIMEOUT_SEC, strict=True)] | None = None
 
 
-def chat_id(ctx: Context) -> str:
+MISSING_CONVERSATION_CODE = "missing_conversation_id"
+MISSING_CONVERSATION_MESSAGE = "Open Codex Worker in an Antigravity App conversation."
+
+
+class MissingConversationIdError(ValueError):
+    """Raised when a tool call lacks antigravity.google/conversation_id."""
+
+
+def optional_chat_id(ctx: Context) -> str | None:
     meta = ctx.request_context.meta
     if hasattr(meta, "model_dump"):
         meta = meta.model_dump(by_alias=True, exclude_none=True)
     value = (meta or {}).get("antigravity.google/conversation_id")
     if not isinstance(value, str) or not value.strip():
-        raise ValueError("Open Codex Worker in an Antigravity App conversation.")
+        return None
     return value
+
+
+def chat_id(ctx: Context) -> str:
+    value = optional_chat_id(ctx)
+    if value is None:
+        raise MissingConversationIdError(MISSING_CONVERSATION_MESSAGE)
+    return value
+
+
+def waiting_queue_state() -> dict:
+    return {"limit": DEFAULT_SETTINGS.limit, "jobs": [], "waiting_for_conversation": True}
+
+
+def missing_conversation_result() -> CallToolResult:
+    return CallToolResult(
+        content=[TextContent(type="text", text=MISSING_CONVERSATION_MESSAGE)],
+        is_error=True,
+        structured_content={"code": MISSING_CONVERSATION_CODE},
+    )
 
 
 @asynccontextmanager
@@ -67,7 +94,10 @@ apps.add_html_resource(uri, html.replace("<!--bundle-->", f"<script>{bundle}</sc
 }})
 async def codex_monitor(ctx: Context) -> dict:
     """Open the task monitor for this Antigravity conversation."""
-    return manager.list(chat_id(ctx))
+    chat = optional_chat_id(ctx)
+    if chat is None:
+        return waiting_queue_state()
+    return manager.list(chat)
 
 
 @apps.tool(resource_uri=uri, visibility=["app"])
@@ -76,6 +106,8 @@ async def codex_history(ctx: Context, job_id: str, cursor: Annotated[str, Field(
     try:
         chat = chat_id(ctx).strip()
         data = await read_history(chat, manager.get_job(chat, job_id), cursor)
+    except MissingConversationIdError:
+        return missing_conversation_result()
     except HistoryCursorExpired as exc:
         return CallToolResult(
             content=[TextContent(type="text", text=str(exc))], is_error=True,
@@ -112,8 +144,11 @@ async def codex_run(
     thread_id to continue a previous session. Timeout is a hard limit from dispatch.
     Omit timeout_sec to use the chat default, initially 24 hours.
     """
+    chat = optional_chat_id(ctx)
+    if chat is None:
+        return missing_conversation_result()
     return manager.submit(
-        chat_id(ctx), prompt=prompt, cwd=cwd, title=title, model=model,
+        chat, prompt=prompt, cwd=cwd, title=title, model=model,
         effort=effort.value if effort else None, sandbox=sandbox, timeout_sec=timeout_sec,
         thread_id=thread_id,
     )
@@ -122,13 +157,20 @@ async def codex_run(
 @mcp.tool()
 async def codex_list(ctx: Context, concurrency: Annotated[int, Field(ge=1, le=MAX_CONCURRENCY, strict=True)] | None = None) -> dict:
     """List compact job summaries. Optionally set this chat's concurrency (default 2)."""
-    return manager.list(chat_id(ctx), limit=concurrency)
+    chat = optional_chat_id(ctx)
+    if chat is None:
+        if concurrency is None:
+            return waiting_queue_state()
+        return missing_conversation_result()
+    return manager.list(chat, limit=concurrency)
 
 
 @mcp.tool()
 async def codex_settings(ctx: Context, settings: SettingsInput | None = None) -> dict:
     """Read or replace this chat's defaults. Null model and effort delegate to Codex."""
-    chat = chat_id(ctx)
+    chat = optional_chat_id(ctx)
+    if chat is None:
+        return missing_conversation_result()
     if settings is None:
         return manager.settings(chat)
     return manager.configure(chat, model=settings.model, effort=settings.effort.value if settings.effort else None,
@@ -138,7 +180,8 @@ async def codex_settings(ctx: Context, settings: SettingsInput | None = None) ->
 @mcp.tool()
 async def codex_models(ctx: Context, refresh: bool = True) -> dict:
     """Fetch the visible Codex model catalog, or read the cached catalog with refresh=false."""
-    chat_id(ctx)
+    if optional_chat_id(ctx) is None:
+        return missing_conversation_result()
     return await catalog.get(refresh=refresh)
 
 
@@ -147,7 +190,10 @@ async def codex_result(ctx: Context, job_id: str,
                        wait_sec: Annotated[float, Field(ge=0, le=60)] = 0,
                        include_events: bool = False) -> dict:
     """Read a job's output, error and changed files. Optionally wait for completion or include recent events."""
-    result = await manager.result(chat_id(ctx), job_id, wait_sec)
+    chat = optional_chat_id(ctx)
+    if chat is None:
+        return missing_conversation_result()
+    result = await manager.result(chat, job_id, wait_sec)
     if not include_events:
         result.pop("events", None)
     return result
@@ -156,13 +202,19 @@ async def codex_result(ctx: Context, job_id: str,
 @mcp.tool()
 async def codex_cancel(ctx: Context, job_id: str) -> dict:
     """Remove a queued job or interrupt a running job in this conversation."""
-    return await manager.cancel(chat_id(ctx), job_id)
+    chat = optional_chat_id(ctx)
+    if chat is None:
+        return missing_conversation_result()
+    return await manager.cancel(chat, job_id)
 
 
 @mcp.tool()
 async def codex_steer(ctx: Context, job_id: str, instruction: str) -> dict:
     """Send an additional instruction to a running Codex turn."""
-    return await manager.steer(chat_id(ctx), job_id, instruction)
+    chat = optional_chat_id(ctx)
+    if chat is None:
+        return missing_conversation_result()
+    return await manager.steer(chat, job_id, instruction)
 
 
 if __name__ == "__main__":

@@ -582,15 +582,24 @@ const connection = new PanelConnection(app, {
   async readQueue() {
     const version = revision;
     const data = await call("codex_list");
+    if (data?.waiting_for_conversation) {
+      notice("task-notice");
+      return { waiting: true };
+    }
     if (version === revision) renderTasks(data);
   },
-  onState(error, manual) {
+  onState(error, manual, waiting = false) {
     $("reconnect").hidden = !manual;
-    const state = hasSnapshot ? "连接中断，当前显示上次结果。" : "暂时无法连接。";
-    notice("connection-notice", error ? state + (manual ? "自动重试已结束。" : "正在重试。") + error : "", !!error);
+    if (waiting) {
+      notice("connection-notice", "等待当前对话开始…");
+      notice("task-notice");
+    } else {
+      const state = hasSnapshot ? "连接中断，当前显示上次结果。" : "暂时无法连接。";
+      notice("connection-notice", error ? state + (manual ? "自动重试已结束。" : "正在重试。") + error : "", !!error);
+    }
     for (const card of cards.values()) {
-      if (error) {
-        if (card.cancelling) notice("action-notice", "取消结果未确认，恢复后请核对任务状态。", true);
+      if (error || waiting) {
+        if (error && card.cancelling) notice("action-notice", "取消结果未确认，恢复后请核对任务状态。", true);
         card.cancelling = false;
         card.pending = false;
         if (card.history.request) card.history.version = null;
@@ -600,7 +609,7 @@ const connection = new PanelConnection(app, {
       if (card.opened && !card.detail.hidden && card.tab === "history") renderDetail(card);
     }
     if (error && settingsOperation === "save") notice("settings-notice", "保存结果未确认，当前保留填写的设置。", true);
-    setSettingsOperation(error ? null : settingsOperation);
+    setSettingsOperation(error || waiting ? null : settingsOperation);
   },
   async onSync(recovered) {
     if (recovered) applyHostContext(app.getHostContext());
@@ -782,8 +791,11 @@ for (const button of viewButtons) {
     view = button.dataset.view;
     selectPanel(viewButtons, button);
     if (view === "settings") {
-      connection.schedule();
-      void readSettings();
+      if (connection.waiting) connection.refresh();
+      else {
+        connection.schedule();
+        void readSettings();
+      }
     } else {
       connection.refresh();
     }
@@ -794,11 +806,19 @@ app.ontoolresult = response => {
   if (connection.disposed || connection.failures) return;
   try {
     const data = payload(response);
+    if (data?.waiting_for_conversation) {
+      notice("task-notice");
+      return;
+    }
     if (!Array.isArray(data?.jobs)) return;
     // Repeated monitor calls update the same tab. Fetch the current queue since
     // the notification itself carries no connection generation or snapshot revision.
     connection.refresh();
   } catch (error) {
+    if (error?.code === "missing_conversation_id") {
+      notice("task-notice");
+      return;
+    }
     showError("task-notice", error);
   }
 };
@@ -811,6 +831,9 @@ document.addEventListener("selectionchange", () => {
 document.addEventListener("visibilitychange", () => {
   connection.schedule();
   if (!document.hidden && (!connection.online || view === "tasks")) connection.refresh();
+});
+window.addEventListener("focus", () => {
+  if (!document.hidden && connection.waiting) connection.refresh();
 });
 window.addEventListener("pagehide", event => {
   if (!event.persisted) connection.dispose();
