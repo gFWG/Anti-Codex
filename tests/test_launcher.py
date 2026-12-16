@@ -88,9 +88,9 @@ class Launcher(unittest.TestCase):
         with patch.dict(runtime.os.environ, {"PATH": "/usr/bin", "CODEX_WORKER_SESSION_SOURCE": "exec"}, clear=True), \
              patch.dict(sys.modules, {"codex_cli_bin": fake_bin}):
             cfg = runtime.config(Path("/tmp/work"))
-        self.assertEqual(cfg.launch_args_override[0], "/opt/wheel/codex")
+        self.assertEqual(cfg.launch_args_override[0], str(fake_bin.bundled_codex_path()))
         self.assertEqual(cfg.launch_args_override[-2:], ("--session-source", "exec"))
-        self.assertTrue(cfg.env["PATH"].startswith("/opt/wheel/bin"))
+        self.assertEqual(cfg.env["PATH"].split(runtime.os.pathsep)[0], str(fake_bin.bundled_path_dir()))
 
         # 4. Bundled wheel without CODEX_WORKER_SESSION_SOURCE stays on standard CodexConfig.
         with patch.dict(runtime.os.environ, {"PATH": "/usr/bin"}, clear=True):
