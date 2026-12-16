@@ -3,6 +3,7 @@ import asyncio
 import contextlib
 from contextvars import copy_context
 from dataclasses import dataclass
+import re
 import time
 
 from openai_codex import ApprovalMode, AsyncCodex, AsyncTurnHandle, LocalImageInput, Sandbox, TextInput
@@ -64,12 +65,69 @@ def _single_line_command(raw, limit):
     return text
 
 
+_PWSH_WRAPPER_RE = re.compile(
+    r'^\s*(?:"[^"]*(?:pwsh|powershell)(?:\.exe)?"|\'[^\']*(?:pwsh|powershell)(?:\.exe)?\'|(?:pwsh|powershell)(?:\.exe)?)\s+'
+    r'(?:-(?:noprofile|nologo|noninteractive|nop|nol)\s+|-(?:executionpolicy|ep)\s+\S+\s+)*'
+    r'(?:-(?:command|c))\s+(?P<body>.+)$',
+    re.IGNORECASE | re.DOTALL,
+)
+_CMD_SPLIT_RE = re.compile(r"\s*(?:\|\||&&|[|;\r\n]+)\s*")
+_COMMAND_ACTION_MAP = {
+    "rg": "search",
+    "grep": "search",
+    "select-string": "search",
+    "findstr": "search",
+    "get-childitem": "listFiles",
+    "gci": "listFiles",
+    "ls": "listFiles",
+    "dir": "listFiles",
+    "tree": "listFiles",
+    "get-content": "read",
+    "gc": "read",
+    "cat": "read",
+    "head": "read",
+    "tail": "read",
+    "type": "read",
+}
+
+
+def _strip_matching_quotes(text: str) -> str:
+    stripped = text.strip()
+    if len(stripped) >= 2 and stripped[0] == stripped[-1] and stripped[0] in ('"', "'"):
+        return stripped[1:-1].strip()
+    return stripped
+
+
+def _infer_command_actions(raw_command: str | None) -> list[str]:
+    if not isinstance(raw_command, str) or not raw_command.strip():
+        return []
+    inner = raw_command.strip()
+    match = _PWSH_WRAPPER_RE.match(inner)
+    if match:
+        inner = _strip_matching_quotes(match.group("body"))
+    inferred: list[str] = []
+    for segment in _CMD_SPLIT_RE.split(inner):
+        seg = segment.strip()
+        if not seg:
+            continue
+        token = seg.split(None, 1)[0].strip('"\'&')
+        cmd_name = token.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
+        action = _COMMAND_ACTION_MAP.get(cmd_name)
+        if action and action not in inferred:
+            inferred.append(action)
+    return inferred
+
+
 def _extract_command_actions(item):
     actions = []
     for action in getattr(item, "command_actions", None) or ():
         kind = getattr(_unwrap(action), "type", None)
         if isinstance(kind, str) and kind and kind not in actions:
             actions.append(kind)
+    if not actions or actions == ["unknown"]:
+        inferred = _infer_command_actions(getattr(item, "command", None))
+        if inferred:
+            return inferred
     return actions
 
 

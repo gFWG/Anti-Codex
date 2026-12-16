@@ -129,17 +129,43 @@ bundle = resources.joinpath("panel.bundle.js").read_text(encoding="utf-8").repla
 apps.add_html_resource(uri, html.replace("<!--bundle-->", f"<script>{bundle}</script>"))
 
 
+def _with_effective_settings(settings_dict: dict) -> dict:
+    defaults = catalog.codex_defaults()
+    effective_model = settings_dict["model"] if settings_dict["model"] is not None else defaults["model"]
+    effective_effort = settings_dict["effort"] if settings_dict["effort"] is not None else defaults["effort"]
+    return settings_dict | {
+        "effective_model": effective_model,
+        "effective_effort": effective_effort,
+    }
+
+
 @apps.tool(
     resource_uri=uri,
     meta={"com.google.antigravity/ui": {"entrypoints": [{"type": "aux_pane", "title": "Codex Worker"}]}},
     annotations=READ_ONLY,
 )
-async def codex_monitor(ctx: Context) -> dict:
-    """Open the task monitor for this Antigravity conversation."""
+async def codex_monitor(ctx: Context) -> CallToolResult:
+    """Open or refresh the Codex Worker monitor side panel (aux_pane) for this Antigravity conversation.
+
+    Returns a concise status summary in content and the read-only queue snapshot in structuredContent.
+    """
     chat = optional_chat_id(ctx)
     if chat is None:
-        return waiting_queue_state()
-    return manager.list(chat)
+        return CallToolResult(
+            content=[TextContent(type="text", text="Codex Worker monitor panel opened; waiting for an active Antigravity conversation.")],
+            structured_content=waiting_queue_state(),
+        )
+    snapshot = manager.list(chat)
+    jobs = snapshot["jobs"]
+    active = sum(1 for job in jobs if job.get("status") in {"queued", "starting", "running"})
+    summary = (
+        f"Codex Worker monitor panel opened for this conversation "
+        f"({len(jobs)} job(s), {active} active, concurrency {snapshot['concurrency']})."
+    )
+    return CallToolResult(
+        content=[TextContent(type="text", text=summary)],
+        structured_content=snapshot,
+    )
 
 
 @apps.tool(resource_uri=uri, visibility=["app"], annotations=READ_ONLY)
@@ -205,25 +231,62 @@ mcp = MCPServer("Codex Worker", lifespan=lifespan, extensions=[apps])
 @mcp.tool(annotations=EXEC_WRITE)
 async def codex_run(
     ctx: Context,
-    prompt: Annotated[str, Field(min_length=1, max_length=100000)],
+    prompt: Annotated[
+        str,
+        Field(
+            min_length=1,
+            max_length=100000,
+            description="Task prompt for Codex covering deliverable, constraints, and verification.",
+        ),
+    ],
     cwd: Annotated[str, Field(description="Existing absolute working directory on this computer.")],
-    title: str | None = None,
-    model: str | None = None,
-    effort: EffortStr | None = None,
-    sandbox: Literal["read-only", "workspace-write"] = "read-only",
-    timeout_sec: Annotated[int, Field(ge=1, le=MAX_TIMEOUT_SEC)] | None = None,
-    thread_id: str | None = None,
-    fork_thread_id: str | None = None,
-    ephemeral: bool = False,
+    title: Annotated[
+        str | None,
+        Field(description="Optional short display title (defaults to the first line of prompt)."),
+    ] = None,
+    model: Annotated[
+        str | None,
+        Field(description="Optional model ID (for example from codex_models). Omit to use chat defaults on new threads or preserve the existing thread model."),
+    ] = None,
+    effort: Annotated[
+        EffortStr | None,
+        Field(description="Optional reasoning effort string supported by the model (for example from codex_models, including 'persistent'). Omit to follow defaults or thread config."),
+    ] = None,
+    sandbox: Annotated[
+        Literal["read-only", "workspace-write"],
+        Field(description="Execution sandbox mode: 'read-only' (default) or 'workspace-write' for authorized edits."),
+    ] = "read-only",
+    timeout_sec: Annotated[
+        int | None,
+        Field(ge=1, le=MAX_TIMEOUT_SEC, description="Optional hard execution timeout in seconds (1-86400). Overrides chat default_timeout_sec; distinct from wait_sec."),
+    ] = None,
+    thread_id: Annotated[
+        str | None,
+        Field(description="Optional existing Codex thread UUID to resume. Mutually exclusive with fork_thread_id and ephemeral=true."),
+    ] = None,
+    fork_thread_id: Annotated[
+        str | None,
+        Field(description="Optional existing Codex thread UUID to branch into an independent thread. Mutually exclusive with thread_id."),
+    ] = None,
+    ephemeral: Annotated[
+        bool,
+        Field(description="When true (default false), create an ephemeral thread that is not persisted and cannot be resumed or forked later."),
+    ] = False,
     output_schema: Annotated[
         dict[str, Any] | None,
         Field(description="Optional JSON Schema object constraining the final assistant output for this turn."),
     ] = None,
     images: Annotated[
-        list[Annotated[str, Field(min_length=1, max_length=4096)]],
-        Field(min_length=1, max_length=MAX_IMAGES, description="Optional absolute local image file paths (up to 8)."),
-    ] | None = None,
-    wait_sec: Annotated[float, Field(ge=0, le=MAX_WAIT_SEC)] = 0,
+        Annotated[
+            list[Annotated[str, Field(min_length=1, max_length=4096)]],
+            Field(min_length=1, max_length=MAX_IMAGES),
+        ] | None,
+        Field(description="Optional absolute local image file paths (1-8 items; .png, .jpg, .jpeg, .webp, .gif; max 20 MiB each)."),
+    ] = None,
+    wait_sec: Annotated[
+        float,
+        Field(ge=0, le=MAX_WAIT_SEC, description="Seconds to wait synchronously for completion (0-120, default 0). Timing out returns current running details without cancelling the job."),
+    ] = 0,
 ) -> dict:
     """Queue a Codex task and return its Job ID immediately when wait_sec is 0.
     Opt into workspace-write for edits. New tasks use this chat's model and effort defaults
@@ -248,23 +311,61 @@ async def codex_run(
 async def codex_review(
     ctx: Context,
     cwd: Annotated[str, Field(description="Existing absolute working directory on this computer.")],
-    target_type: Literal["uncommitted_changes", "base_branch", "commit", "custom"] = "uncommitted_changes",
-    branch: Annotated[str, Field(min_length=1, max_length=256)] | None = None,
-    sha: Annotated[str, Field(min_length=1, max_length=128)] | None = None,
-    commit_title: Annotated[str, Field(min_length=1, max_length=200)] | None = None,
-    instructions: Annotated[str, Field(min_length=1, max_length=100000)] | None = None,
-    title: str | None = None,
-    model: str | None = None,
-    effort: EffortStr | None = None,
-    thread_id: str | None = None,
-    ephemeral: bool | None = None,
-    timeout_sec: Annotated[int, Field(ge=1, le=MAX_TIMEOUT_SEC)] | None = None,
-    wait_sec: Annotated[float, Field(ge=0, le=MAX_WAIT_SEC)] = 0,
+    target_type: Annotated[
+        Literal["uncommitted_changes", "base_branch", "commit", "custom"],
+        Field(description="Review scope: 'uncommitted_changes' (no target args), 'base_branch' (requires branch), 'commit' (requires sha, optional commit_title), or 'custom' (requires instructions)."),
+    ] = "uncommitted_changes",
+    branch: Annotated[
+        str | None,
+        Field(min_length=1, max_length=256, description="Base branch name to diff against. Required when target_type='base_branch'; rejected for other target_type values."),
+    ] = None,
+    sha: Annotated[
+        str | None,
+        Field(min_length=1, max_length=128, description="Commit SHA to review. Required when target_type='commit'; rejected for other target_type values."),
+    ] = None,
+    commit_title: Annotated[
+        str | None,
+        Field(min_length=1, max_length=200, description="Optional commit title hint when target_type='commit'; rejected for other target_type values."),
+    ] = None,
+    instructions: Annotated[
+        str | None,
+        Field(min_length=1, max_length=100000, description="Custom review instructions. Required when target_type='custom'; rejected for other target_type values."),
+    ] = None,
+    title: Annotated[
+        str | None,
+        Field(description="Optional short display title (defaults to a summary derived from target_type)."),
+    ] = None,
+    model: Annotated[
+        str | None,
+        Field(description="Optional model ID (for example from codex_models). Omit to use chat defaults on new threads or preserve the existing thread model."),
+    ] = None,
+    effort: Annotated[
+        EffortStr | None,
+        Field(description="Optional reasoning effort string supported by the model. Omit to follow defaults or thread config."),
+    ] = None,
+    thread_id: Annotated[
+        str | None,
+        Field(description="Optional existing Codex thread UUID to run an inline review on. Mutually exclusive with ephemeral=true."),
+    ] = None,
+    ephemeral: Annotated[
+        bool | None,
+        Field(description="Whether the review thread is ephemeral (not persisted). Defaults to true when thread_id is omitted, or false when thread_id is provided; pass false to keep a new review thread for follow-up or forking."),
+    ] = None,
+    timeout_sec: Annotated[
+        int | None,
+        Field(ge=1, le=MAX_TIMEOUT_SEC, description="Optional hard execution timeout in seconds (1-86400). Overrides chat default_timeout_sec; distinct from wait_sec."),
+    ] = None,
+    wait_sec: Annotated[
+        float,
+        Field(ge=0, le=MAX_WAIT_SEC, description="Seconds to wait synchronously for completion (0-120, default 0). Timing out returns current running details without cancelling the job."),
+    ] = 0,
 ) -> dict:
-    """Queue a native read-only Codex code review (review/start) for uncommitted changes,
-    a base branch diff, a specific commit, or custom review instructions.
-    Defaults to an ephemeral thread when thread_id is omitted so throwaway reviews do not
-    persist; pass ephemeral=false to keep the review thread for follow-up or forking.
+    """Queue a native read-only Codex code review (review/start).
+    Select target_type='uncommitted_changes' (no extra target fields), 'base_branch' (requires branch),
+    'commit' (requires sha, optional commit_title), or 'custom' (requires instructions).
+    Defaults to ephemeral=true when thread_id is omitted so throwaway reviews do not persist; pass
+    ephemeral=false to keep the thread for follow-up or forking. Native review jobs do not support
+    codex_steer and may report token_usage as null.
     """
     chat = optional_chat_id(ctx)
     if chat is None:
@@ -289,7 +390,7 @@ async def codex_review(
 
 @mcp.tool(annotations=READ_ONLY)
 async def codex_list(ctx: Context) -> dict:
-    """List compact job summaries and current concurrency for this conversation."""
+    """Read-only list of compact job summaries and current concurrency for this conversation (up to 32 recent jobs) without opening or updating the monitor side panel. Each summary includes resumable and, while active, last_activity_age_sec."""
     chat = optional_chat_id(ctx)
     if chat is None:
         return waiting_queue_state()
@@ -297,13 +398,22 @@ async def codex_list(ctx: Context) -> dict:
 
 
 @mcp.tool(annotations=IDEMPOTENT_WRITE)
-async def codex_settings(ctx: Context, settings: SettingsInput | None = None) -> dict:
-    """Read or partially update this chat's defaults. Omitted fields keep current values; null model or effort delegates to Codex."""
+async def codex_settings(
+    ctx: Context,
+    settings: Annotated[
+        SettingsInput | None,
+        Field(description="Partial chat default overrides. Omit or pass null to read current settings and effective Codex defaults without modifying them."),
+    ] = None,
+) -> dict:
+    """Read or partially update this chat's defaults (model, effort, concurrency, default_timeout_sec).
+    Omitted fields keep current values; passing null for model or effort delegates to Codex's configured defaults.
+    Always returns effective_model and effective_effort showing the defaults resolved for new threads.
+    """
     chat = optional_chat_id(ctx)
     if chat is None:
         return missing_conversation_result()
     if settings is None:
-        return manager.settings(chat)
+        return _with_effective_settings(manager.settings(chat))
     updates = {}
     fields = settings.model_fields_set
     if "model" in fields:
@@ -318,12 +428,18 @@ async def codex_settings(ctx: Context, settings: SettingsInput | None = None) ->
         if settings.default_timeout_sec is None:
             raise ValueError(f"default_timeout_sec must be an integer from 1 to {MAX_TIMEOUT_SEC}")
         updates["default_timeout_sec"] = settings.default_timeout_sec
-    return manager.configure(chat, **updates)
+    return _with_effective_settings(manager.configure(chat, **updates))
 
 
 @mcp.tool(annotations=READ_ONLY)
-async def codex_models(ctx: Context, refresh: bool = True) -> dict:
-    """Fetch the visible Codex model catalog, or read the cached catalog with refresh=false."""
+async def codex_models(
+    ctx: Context,
+    refresh: Annotated[
+        bool,
+        Field(description="When true (default), query the live Codex model catalog; when false, return the in-memory cache immediately."),
+    ] = True,
+) -> dict:
+    """Fetch visible Codex models and supported reasoning efforts (model/list). Returns {models, cached}, where cached=false indicates the catalog has not been fetched yet in this worker process."""
     if optional_chat_id(ctx) is None:
         return missing_conversation_result()
     return await catalog.get(refresh=refresh)
@@ -332,20 +448,40 @@ async def codex_models(ctx: Context, refresh: bool = True) -> dict:
 @mcp.tool(annotations=READ_ONLY)
 async def codex_result(
     ctx: Context,
-    job_id: Annotated[str, Field(min_length=1, max_length=64)] | None = None,
+    job_id: Annotated[
+        str | None,
+        Field(min_length=1, max_length=64, description="Single Job ID to wait for and inspect. Mutually exclusive with job_ids (specify exactly one)."),
+    ] = None,
     job_ids: Annotated[
-        list[Annotated[str, Field(min_length=1, max_length=64)]],
-        Field(min_length=1, max_length=MAX_CHAT_JOBS),
-    ] | None = None,
-    wait_sec: Annotated[float, Field(ge=0, le=MAX_WAIT_SEC)] = 0,
-    include_events: bool = False,
-    include_diff: bool = False,
-    include_commands: bool = False,
+        Annotated[
+            list[Annotated[str, Field(min_length=1, max_length=64)]],
+            Field(min_length=1, max_length=MAX_CHAT_JOBS),
+        ] | None,
+        Field(description="List of 1-32 Job IDs to watch in parallel (returns when any watched job terminates or wait_sec elapses). Mutually exclusive with job_id."),
+    ] = None,
+    wait_sec: Annotated[
+        float,
+        Field(ge=0, le=MAX_WAIT_SEC, description="Seconds to wait for completion (0-120, default 0). Timing out does not cancel any job."),
+    ] = 0,
+    include_events: Annotated[
+        bool,
+        Field(description="When true, include recent bounded activity events (up to 100) and events_omitted count."),
+    ] = False,
+    include_diff: Annotated[
+        bool,
+        Field(description="When true on a single job_id query, include the bounded native unified diff (up to 128 KiB) and diff_truncated flag. Rejected when job_ids is used."),
+    ] = False,
+    include_commands: Annotated[
+        bool,
+        Field(description="When true on a single job_id query, include executed commands (up to 50) with exit codes and actions. Rejected when job_ids is used."),
+    ] = False,
 ) -> dict:
     """Wait for and read job output, error, changed files, and live/final token usage.
-    Pass exactly one of job_id (single job detail) or job_ids (wait until any watched job
-    finishes, returning ready details and pending summaries). wait_sec supports up to 120s.
-    include_diff and include_commands apply to single job_id queries only."""
+    Pass exactly one of job_id (single job detail) or job_ids (wait until any watched job finishes,
+    returning ready details and pending summaries). wait_sec supports up to 120s. include_diff and
+    include_commands apply to single job_id queries only. status, health (normal, retrying, quiet,
+    checking), and job_kind are stable English enums; activity and events[].text are localized UI strings.
+    """
     chat = optional_chat_id(ctx)
     if chat is None:
         return missing_conversation_result()
@@ -371,8 +507,14 @@ async def codex_result(
 
 
 @mcp.tool(annotations=IDEMPOTENT_WRITE)
-async def codex_cancel(ctx: Context, job_id: str) -> dict:
-    """Remove a queued job or interrupt a running job in this conversation."""
+async def codex_cancel(
+    ctx: Context,
+    job_id: Annotated[
+        str,
+        Field(min_length=1, max_length=64, description="Job ID in this conversation to cancel (queued) or interrupt (running)."),
+    ],
+) -> dict:
+    """Remove a queued job or interrupt a running job in this conversation. Idempotent for terminal jobs; returns the job summary with cancelled (bool) and already_terminal (bool)."""
     chat = optional_chat_id(ctx)
     if chat is None:
         return missing_conversation_result()
@@ -380,8 +522,18 @@ async def codex_cancel(ctx: Context, job_id: str) -> dict:
 
 
 @mcp.tool(annotations=NON_IDEMPOTENT_WRITE)
-async def codex_steer(ctx: Context, job_id: str, instruction: str) -> dict:
-    """Send an additional instruction to a running Codex turn."""
+async def codex_steer(
+    ctx: Context,
+    job_id: Annotated[
+        str,
+        Field(min_length=1, max_length=64, description="ID of a currently running turn job in this conversation (native review jobs do not support steering)."),
+    ],
+    instruction: Annotated[
+        str,
+        Field(min_length=1, max_length=100000, description="Additional instruction to append to the active Codex turn (one pending steer at a time; 30s acknowledgement timeout)."),
+    ],
+) -> dict:
+    """Send an additional instruction to a currently running Codex turn job (turn/steer). Fails if the job is not running, is a native review job, or already has an unacknowledged steer."""
     chat = optional_chat_id(ctx)
     if chat is None:
         return missing_conversation_result()

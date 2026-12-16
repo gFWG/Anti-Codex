@@ -321,6 +321,43 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(job.commands[-1][1]["exit_code"], 2)
         self.assertEqual(job.commands[-1][1]["duration_ms"], 1500)
 
+    def test_command_action_inference_for_powershell_wrappers(self):
+        cases = [
+            (
+                '"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -Command "rg --files -g \'README*\'"',
+                ["unknown"],
+                ["search"],
+            ),
+            (
+                '"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -Command \'Get-ChildItem -Force | Select-Object Name\'',
+                [],
+                ["listFiles"],
+            ),
+            (
+                '"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -NoProfile -Command \'Get-Content README.md -TotalCount 60\'',
+                ["unknown"],
+                ["read"],
+            ),
+            (
+                'powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command "gci && gc README.md"',
+                ["unknown"],
+                ["listFiles", "read"],
+            ),
+            (
+                "pytest -q",
+                ["unknown"],
+                ["unknown"],
+            ),
+        ]
+        for command_text, native_types, expected in cases:
+            cmd_item = item(
+                "commandExecution",
+                id="cmd",
+                command=command_text,
+                command_actions=[NS(root=NS(type=t)) for t in native_types],
+            )
+            self.assertEqual(backend._extract_command_actions(cmd_item), expected)
+
     async def test_metadata_backfill_reroute_live_usage_and_diffs(self):
         live_usages = []
         handle = Handle([

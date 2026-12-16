@@ -82,9 +82,12 @@ async def smoke(root, data, work, discovery_only=False):
         assert unbound_settings.structured_content == {"code": "missing_conversation_id"}
 
         assert (await call("codex_monitor"))["concurrency"] == 2
-        initial = {"model": None, "effort": None, "concurrency": 2, "default_timeout_sec": 86400}
-        assert await call("codex_settings") == initial
-        assert (await call("codex_models", {"refresh": False})) == {"models": []}
+        initial = await call("codex_settings")
+        assert {k: initial[k] for k in ("model", "effort", "concurrency", "default_timeout_sec")} == {
+            "model": None, "effort": None, "concurrency": 2, "default_timeout_sec": 86400,
+        }
+        assert "effective_model" in initial and "effective_effort" in initial
+        assert (await call("codex_models", {"refresh": False})) == {"models": [], "cached": False}
         if discovery_only:
             print("PASS MCP handshake / eleven tools / monitor resource / chat settings", flush=True)
             return
@@ -97,16 +100,13 @@ async def smoke(root, data, work, discovery_only=False):
         effort = chosen["defaultReasoningEffort"]
         assert chosen["displayName"] and (not supported or effort in supported), chosen
         defaults = {"model": model, "effort": effort if supported else None, "concurrency": 1, "default_timeout_sec": 600}
-        assert await call("codex_settings", {"settings": defaults}) == {
-            "model": model, "effort": defaults["effort"], "concurrency": 1, "default_timeout_sec": 600,
-        }
+        expected_defaults = {**defaults, "effective_model": model, "effective_effort": defaults["effort"]}
+        assert await call("codex_settings", {"settings": defaults}) == expected_defaults
         assert await call("codex_settings", {"settings": {"concurrency": 8}}) == {
-            "model": model, "effort": defaults["effort"], "concurrency": 8, "default_timeout_sec": 600,
+            **expected_defaults, "concurrency": 8,
         }
         assert (await call("codex_list"))["concurrency"] == 8
-        assert await call("codex_settings", {"settings": {"concurrency": 1}}) == {
-            "model": model, "effort": defaults["effort"], "concurrency": 1, "default_timeout_sec": 600,
-        }
+        assert await call("codex_settings", {"settings": {"concurrency": 1}}) == expected_defaults
         assert await call("codex_settings", chat="B") == initial
         assert (await call("codex_list"))["concurrency"] == 1
         assert (await call("codex_list", chat="B")) == {"concurrency": 2, "jobs": []}

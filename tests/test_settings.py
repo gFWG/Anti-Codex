@@ -122,7 +122,7 @@ async def test_catalog_shares_concurrent_refresh_and_retains_cache_on_failure(mo
 
     loader = AsyncMock(side_effect=load)
     monkeypatch.setattr(catalog, "list_models", loader)
-    assert await cache.get(refresh=False) == {"models": []}
+    assert await cache.get(refresh=False) == {"models": [], "cached": False}
     loader.assert_not_awaited()
     first = asyncio.create_task(cache.get(refresh=True))
     await started.wait()
@@ -130,16 +130,29 @@ async def test_catalog_shares_concurrent_refresh_and_retains_cache_on_failure(mo
     await asyncio.sleep(0)
     first.cancel()
     await asyncio.gather(first, return_exceptions=True)
-    assert await cache.get(refresh=False) == {"models": []}
+    assert await cache.get(refresh=False) == {"models": [], "cached": False}
     ready.set()
-    assert await second == expected
+    assert await second == {"models": expected["models"], "cached": True}
     loader.assert_awaited_once()
 
     loader.side_effect = RuntimeError("catalog unavailable")
     with pytest.raises(RuntimeError, match="catalog unavailable"):
         await cache.get(refresh=True)
-    assert await cache.get(refresh=False) == expected
+    assert await cache.get(refresh=False) == {"models": expected["models"], "cached": True}
     await cache.shutdown()
+
+
+async def test_codex_defaults_reads_codex_home_toml_and_handles_missing_or_invalid(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    cache = catalog.ModelCatalog()
+    assert cache.codex_defaults() == {"model": None, "effort": None}
+
+    config_file = tmp_path / "config.toml"
+    config_file.write_text('model = "gpt-6.1-terra"\nmodel_reasoning_effort = "high"\n', encoding="utf-8")
+    assert cache.codex_defaults() == {"model": "gpt-6.1-terra", "effort": "high"}
+
+    config_file.write_text("not = [valid toml", encoding="utf-8")
+    assert cache.codex_defaults() == {"model": None, "effort": None}
 
 
 async def test_catalog_shutdown_cancels_refresh(monkeypatch):

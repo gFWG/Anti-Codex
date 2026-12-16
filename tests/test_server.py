@@ -35,7 +35,9 @@ async def isolated_manager(monkeypatch):
         await mgr.shutdown()
 
 
-async def test_effort_schema_allows_dynamic_values_and_persistent(isolated_manager, tmp_path):
+async def test_effort_schema_allows_dynamic_values_and_persistent(isolated_manager, tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setattr(server.catalog, "_codex_defaults", None)
     tools = {tool.name: tool for tool in await server.mcp.list_tools()}
     run_effort = tools["codex_run"].input_schema["properties"]["effort"]
     assert "enum" not in json.dumps(run_effort)
@@ -51,6 +53,8 @@ async def test_effort_schema_allows_dynamic_values_and_persistent(isolated_manag
         "effort": "persistent",
         "concurrency": 2,
         "default_timeout_sec": MAX_TIMEOUT_SEC,
+        "effective_model": None,
+        "effective_effort": "persistent",
     }
     job = await server.codex_run(ctx, prompt="check", cwd=str(tmp_path), effort="future-tier")
     assert job["effort"] == "future-tier"
@@ -59,7 +63,9 @@ async def test_effort_schema_allows_dynamic_values_and_persistent(isolated_manag
     assert detail["output"] == "ran:future-tier"
 
 
-async def test_settings_patch_semantics_and_null_validation(isolated_manager):
+async def test_settings_patch_semantics_and_null_validation(isolated_manager, tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setattr(server.catalog, "_codex_defaults", None)
     ctx = make_ctx("chat-patch")
     initial = await server.codex_settings(ctx, server.SettingsInput(
         model="gpt-6.3-astra", effort="persistent", concurrency=4, default_timeout_sec=300,
@@ -69,6 +75,8 @@ async def test_settings_patch_semantics_and_null_validation(isolated_manager):
         "effort": "persistent",
         "concurrency": 4,
         "default_timeout_sec": 300,
+        "effective_model": "gpt-6.3-astra",
+        "effective_effort": "persistent",
     }
 
     # Partial update preserves untouched fields.
@@ -78,6 +86,8 @@ async def test_settings_patch_semantics_and_null_validation(isolated_manager):
         "effort": "persistent",
         "concurrency": 6,
         "default_timeout_sec": 300,
+        "effective_model": "gpt-6.3-astra",
+        "effective_effort": "persistent",
     }
 
     # Empty patch leaves everything unchanged.
@@ -90,6 +100,8 @@ async def test_settings_patch_semantics_and_null_validation(isolated_manager):
         "effort": "persistent",
         "concurrency": 6,
         "default_timeout_sec": 300,
+        "effective_model": None,
+        "effective_effort": "persistent",
     }
 
     # Explicit null on non-nullable integers is rejected.
@@ -152,6 +164,7 @@ async def test_codex_result_and_codex_diff_filtering_and_bounds(isolated_manager
 
     default_res = await server.codex_result(ctx, job.id)
     assert "events" not in default_res
+    assert "events_omitted" not in default_res
     assert "diff" not in default_res
     assert "commands" not in default_res
     assert default_res["has_diff"] is True
@@ -212,7 +225,7 @@ async def test_tools_handle_missing_or_blank_conversation_id_without_masked_erro
     params = StdioServerParameters(
         command=sys.executable,
         args=["-m", "codex_worker.server"],
-        env={**os.environ, "PLUGIN_DATA": str(tmp_path)},
+        env={**os.environ, "PLUGIN_DATA": str(tmp_path), "CODEX_HOME": str(tmp_path)},
     )
     async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as session:
         await session.initialize()
@@ -220,6 +233,7 @@ async def test_tools_handle_missing_or_blank_conversation_id_without_masked_erro
         for meta in (None, {}, {"antigravity.google/conversation_id": "   "}):
             monitor = await session.call_tool("codex_monitor", {}, meta=meta)
             assert monitor.is_error is False
+            assert monitor.content and monitor.content[0].text
             assert _parse_payload(monitor) == EXPECTED_WAITING
 
             listed = await session.call_tool("codex_list", {}, meta=meta)
@@ -239,6 +253,7 @@ async def test_tools_handle_missing_or_blank_conversation_id_without_masked_erro
         chat_meta = {"antigravity.google/conversation_id": "chat-1"}
         bound_monitor = await session.call_tool("codex_monitor", {}, meta=chat_meta)
         assert bound_monitor.is_error is False
+        assert "concurrency 2" in bound_monitor.content[0].text
         assert _parse_payload(bound_monitor) == {"concurrency": 2, "jobs": []}
 
         bound_list = await session.call_tool("codex_list", {}, meta=chat_meta)
@@ -285,7 +300,7 @@ async def test_stdio_persistence_across_server_restart(tmp_path):
     params = StdioServerParameters(
         command=sys.executable,
         args=["-m", "codex_worker.server"],
-        env={**os.environ, "PLUGIN_DATA": str(tmp_path)},
+        env={**os.environ, "PLUGIN_DATA": str(tmp_path), "CODEX_HOME": str(tmp_path)},
     )
     async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as session:
         await session.initialize()
@@ -323,6 +338,8 @@ async def test_stdio_persistence_across_server_restart(tmp_path):
             "effort": "persistent",
             "concurrency": 3,
             "default_timeout_sec": 300,
+            "effective_model": "gpt-6.3-astra",
+            "effective_effort": "persistent",
         }
         listed = await session.call_tool("codex_list", {}, meta=chat_meta)
         data = _parse_payload(listed)
@@ -377,3 +394,50 @@ async def test_codex_run_p3_params_and_codex_review_tool(isolated_manager, tmp_p
     assert reviewed["job_kind"] == "review"
     assert reviewed["ephemeral"] is True
     assert reviewed["sandbox"] == "read-only"
+
+
+async def test_user_facing_tool_schemas_have_complete_field_descriptions():
+    tools = {tool.name: tool for tool in await server.mcp.list_tools()}
+    user_tools = (
+        "codex_monitor", "codex_run", "codex_review", "codex_list",
+        "codex_settings", "codex_models", "codex_result", "codex_cancel", "codex_steer",
+    )
+    for name in user_tools:
+        tool = tools[name]
+        assert tool.description and tool.description.strip(), name
+        props = tool.input_schema.get("properties", {})
+        for prop_name, prop_schema in props.items():
+            desc = prop_schema.get("description")
+            assert isinstance(desc, str) and desc.strip(), f"{name}.{prop_name} missing description"
+    settings_props = tools["codex_settings"].input_schema["$defs"]["SettingsInput"]["properties"]
+    for prop_name, prop_schema in settings_props.items():
+        desc = prop_schema.get("description")
+        assert isinstance(desc, str) and desc.strip(), f"SettingsInput.{prop_name} missing description"
+
+
+async def test_codex_settings_effective_defaults_and_codex_monitor_result(isolated_manager, tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setattr(server.catalog, "_codex_defaults", None)
+    (tmp_path / "config.toml").write_text('model = "gpt-6.1-terra"\nmodel_reasoning_effort = "medium"\n', encoding="utf-8")
+
+    ctx = make_ctx("chat-effective")
+    current = await server.codex_settings(ctx)
+    assert current == {
+        "model": None,
+        "effort": None,
+        "concurrency": 2,
+        "default_timeout_sec": MAX_TIMEOUT_SEC,
+        "effective_model": "gpt-6.1-terra",
+        "effective_effort": "medium",
+    }
+
+    overridden = await server.codex_settings(ctx, server.SettingsInput(effort="high"))
+    assert overridden["effective_model"] == "gpt-6.1-terra"
+    assert overridden["effective_effort"] == "high"
+
+    await server.codex_run(ctx, prompt="fast", cwd=str(tmp_path), wait_sec=2)
+    monitor_res = await server.codex_monitor(ctx)
+    assert monitor_res.is_error is False
+    assert "1 job(s), 0 active, concurrency 2" in monitor_res.content[0].text
+    assert monitor_res.structured_content["concurrency"] == 2
+    assert len(monitor_res.structured_content["jobs"]) == 1

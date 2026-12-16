@@ -50,6 +50,10 @@ def _validate_wait_sec(wait_sec: float) -> float:
     return float(wait_sec)
 
 
+def _round_ts(value):
+    return round(value, 3) if isinstance(value, float) else value
+
+
 def _truncate_utf8(text: str, max_bytes: int) -> tuple[str, bool]:
     encoded = text.encode("utf-8")
     if len(encoded) <= max_bytes:
@@ -513,20 +517,28 @@ class Job:
     def summary(self) -> dict:
         now = time.time()
         end = self.ended_at or now
+        ts_fields = {
+            "created_at", "started_at", "ended_at",
+            "last_event_at", "last_native_event_at", "last_probe_at",
+        }
         fields = (
             "id", "title", "status", "model", "effort", "cwd", "sandbox",
             "thread_id", "turn_id", "created_at", "started_at", "ended_at",
             "last_event_at", "activity", "health", "last_native_event_at", "last_probe_at",
         )
-        result = {name: getattr(self, name) for name in fields}
+        result = {
+            name: (_round_ts(getattr(self, name)) if name in ts_fields else getattr(self, name))
+            for name in fields
+        }
         result["job_kind"] = self.job_kind
         result["ephemeral"] = self.ephemeral
+        result["resumable"] = bool(self.thread_id) and not self.ephemeral
         if self.forked_from_thread_id:
             result["forked_from_thread_id"] = self.forked_from_thread_id
         if self.image_count > 0:
             result["image_count"] = self.image_count
         result["token_usage"] = self.token_usage
-        result["elapsed_sec"] = max(0, end - self.started_at) if self.started_at else 0
+        result["elapsed_sec"] = round(max(0.0, end - self.started_at), 2) if self.started_at else 0
         result["last_activity_age_sec"] = self._last_activity_age_sec(now)
         if self.restored:
             result["restored"] = True
@@ -537,9 +549,10 @@ class Job:
         if len(output) > MAX_OUTPUT:
             output = output[:MAX_OUTPUT] + "\n[output truncated]"
         _, _, diff_bytes = self.get_diff()
+        events = [{"time": _round_ts(event["time"]), "text": event["text"]} for event in self.events]
         return self.summary() | {
             "output": output, "token_usage": self.token_usage,
-            "error": self.error, "events": list(self.events),
+            "error": self.error, "events": events,
             "files": self._files_with_stats(), "events_omitted": self.events_omitted,
             "files_omitted": self.files_omitted,
             "has_diff": diff_bytes > 0,
@@ -1031,6 +1044,7 @@ class Manager:
         detail = job.detail()
         if not include_events:
             detail.pop("events", None)
+            detail.pop("events_omitted", None)
         if include_commands:
             detail["commands"] = list(job.commands)
             detail["commands_omitted"] = job.commands_omitted
@@ -1082,6 +1096,7 @@ class Manager:
             detail = job.detail()
             if not include_events:
                 detail.pop("events", None)
+                detail.pop("events_omitted", None)
             ready.append(detail)
 
         if ready:
@@ -1110,9 +1125,10 @@ class Manager:
 
     async def cancel(self, chat, job_id):
         job = self.get_job(chat, job_id)
+        already_terminal = job.done.is_set() or job.status in TERMINAL_MESSAGES
         self._request_cancel(job, "cancelled")
         await asyncio.shield(job.done.wait())
-        return job.summary()
+        return job.summary() | {"cancelled": job.status == "cancelled", "already_terminal": already_terminal}
 
     async def steer(self, chat, job_id, instruction):
         job = self.get_job(chat, job_id)

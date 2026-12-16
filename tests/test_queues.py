@@ -655,3 +655,44 @@ async def test_p3_fork_ephemeral_validation_and_review_conflicts(tmp_path):
         await m.result("a", rev2["id"], 1)
     finally:
         await m.shutdown()
+
+
+async def test_cancel_feedback_resumable_and_rounded_timings(tmp_path):
+    gate = asyncio.Event()
+    tid = "33333333-3333-4333-8333-333333333333"
+
+    async def runner(job):
+        job.status = "running"
+        if job.prompt == "block":
+            await gate.wait()
+        job.thread_id = tid
+
+    m = Manager(runner)
+    try:
+        fast = m.submit("a", prompt="fast", cwd=str(tmp_path))
+        assert fast["resumable"] is False
+        done = await m.result("a", fast["id"], 1)
+        assert done["resumable"] is True
+        assert len(str(done["elapsed_sec"]).split(".")[-1]) <= 2
+        assert len(str(done["created_at"]).split(".")[-1]) <= 3
+
+        cancel_completed = await m.cancel("a", fast["id"])
+        assert cancel_completed["cancelled"] is False
+        assert cancel_completed["already_terminal"] is True
+
+        eph = m.submit("a", prompt="eph", cwd=str(tmp_path), ephemeral=True)
+        eph_done = await m.result("a", eph["id"], 1)
+        assert eph_done["resumable"] is False
+
+        blocking = m.submit("a", prompt="block", cwd=str(tmp_path))
+        await asyncio.sleep(0)
+        cancelled = await m.cancel("a", blocking["id"])
+        assert cancelled["cancelled"] is True
+        assert cancelled["already_terminal"] is False
+
+        cancelled_again = await m.cancel("a", blocking["id"])
+        assert cancelled_again["cancelled"] is True
+        assert cancelled_again["already_terminal"] is True
+    finally:
+        gate.set()
+        await m.shutdown()
