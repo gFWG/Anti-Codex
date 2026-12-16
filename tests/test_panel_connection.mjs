@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { setImmediate as flush } from "node:timers/promises";
 import test from "node:test";
 import { PanelConnection } from "../frontend/connection.mjs";
+import { selectTimelineEvents, summarizeFileChanges } from "../frontend/view-helpers.mjs";
 
 function setup(t, app, overrides = {}) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -234,4 +235,103 @@ test("missing_conversation_id rejection enters waiting state and transport close
   await flush();
   assert.equal(connection.online, true);
   assert.equal(connection.waiting, false);
+});
+
+test("rejected app.close() does not break subsequent reconnects", async t => {
+  let handshakes = 0;
+  let reads = 0;
+  const app = {
+    async connect() { handshakes++; },
+    async close() { throw new Error("close failed"); },
+    async callServerTool() {
+      if (++reads === 2) throw Object.assign(new Error("lost"), { code: "CONNECTION_CLOSED" });
+      return {};
+    },
+  };
+  const { connection } = setup(t, app);
+  await connection.sync();
+  await connection.sync();
+  assert.equal(connection.online, false);
+  t.mock.timers.tick(1000);
+  await flush();
+  assert.equal(connection.online, true);
+  assert.equal(handshakes, 2);
+});
+
+test("connect() resolving after dispose closes the stale transport", async t => {
+  const handshake = Promise.withResolvers();
+  let closes = 0;
+  const app = {
+    connect() { return handshake.promise; },
+    async close() { closes++; },
+    async callServerTool() { return {}; },
+  };
+  const { connection } = setup(t, app);
+  const syncing = connection.sync();
+  connection.dispose();
+  const closesBeforeResolve = closes;
+  handshake.resolve();
+  await syncing;
+  assert.equal(connection.linked, false);
+  assert.equal(closes, closesBeforeResolve + 1);
+});
+
+test("queued calls wake up immediately when connection goes offline", async t => {
+  const gates = [];
+  const app = {
+    async connect() {},
+    callServerTool() {
+      const gate = Promise.withResolvers();
+      gates.push(gate);
+      return gate.promise;
+    },
+  };
+  const { connection } = setup(t, app, { readQueue: async () => {} });
+  await connection.sync();
+  const inflight = Array.from({ length: 3 }, () => connection.call("codex_history", {}));
+  const queued = connection.call("codex_result", {});
+  app.onclose();
+  await assert.rejects(queued, /连接已中断/);
+  for (const gate of gates) gate.resolve();
+  await Promise.allSettled(inflight);
+});
+
+test("selectTimelineEvents keeps up to 10 items (first 4 + ellipsis + latest 6)", () => {
+  const ten = Array.from({ length: 10 }, (_, i) => ({ time: i, text: `e${i}` }));
+  const exact = selectTimelineEvents(ten);
+  assert.equal(exact.length, 10);
+  assert.ok(exact.every(item => !item.ellipsis));
+
+  const twenty = Array.from({ length: 20 }, (_, i) => ({ time: i, text: `e${i}` }));
+  const sliced = selectTimelineEvents(twenty);
+  assert.equal(sliced.length, 11);
+  assert.deepEqual(sliced.slice(0, 4).map(x => x.event.text), ["e0", "e1", "e2", "e3"]);
+  assert.deepEqual(sliced[4], { ellipsis: true, omitted: 10 });
+  assert.deepEqual(sliced.slice(5).map(x => x.event.text), ["e14", "e15", "e16", "e17", "e18", "e19"]);
+});
+
+test("summarizeFileChanges computes git-style totals and collapses beyond 5 files", () => {
+  const fiveFiles = Array.from({ length: 5 }, (_, i) => ({
+    path: `src/f${i}.js`,
+    kind: i === 0 ? "add" : i === 1 ? "delete" : "update",
+    added: i === 1 ? 0 : 10,
+    removed: i === 0 ? 0 : 2,
+  }));
+  const five = summarizeFileChanges(fiveFiles);
+  assert.equal(five.defaultCollapsed, false);
+  assert.equal(five.totalFiles, 5);
+  assert.equal(five.totalAdded, 40);
+  assert.equal(five.totalRemoved, 8);
+  assert.equal(five.entries[0].badge, "A");
+  assert.equal(five.entries[1].badge, "D");
+  assert.equal(five.entries[2].badge, "M");
+  assert.deepEqual(five.entries[0].bars, { add: 5, del: 0 });
+  assert.deepEqual(five.entries[1].bars, { add: 0, del: 2 });
+  assert.equal(five.entries[2].bars.add + five.entries[2].bars.del, 5);
+  assert.ok(five.entries[2].bars.add >= 1 && five.entries[2].bars.del >= 1);
+
+  const sixFiles = [...fiveFiles, { path: "src/f5.js", kind: "update", added: 1, removed: 0 }];
+  const six = summarizeFileChanges(sixFiles, 3);
+  assert.equal(six.defaultCollapsed, true);
+  assert.equal(six.omittedFiles, 3);
 });

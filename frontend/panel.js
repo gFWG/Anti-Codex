@@ -1,5 +1,6 @@
 import { App, applyDocumentTheme, applyHostStyleVariables, applyHostFonts } from "@modelcontextprotocol/ext-apps";
 import { PanelConnection } from "./connection.mjs";
+import { MAX_AUTO_EXPAND_CHARS, selectTimelineEvents, summarizeFileChanges } from "./view-helpers.mjs";
 
 const app = new App({ name: "Codex Worker", version: "1.0.0" }, {}, { autoResize: false });
 const $ = id => document.getElementById(id);
@@ -106,7 +107,8 @@ function createCard(job) {
     history: {
       list: pick(".history-turns"), status: pick(".history-notice"), more: pick(".history-more"), result: pick(".history-result"),
       turns: [], rendered: new Map(), messageIndex: 0, cursor: null, version: null, loaded: false, paged: false,
-      request: null, nextPageFailed: false, reloadRequired: false, error: "", notice: "", dirty: true, resultKey: null
+      request: null, nextPageFailed: false, reloadRequired: false, error: "", notice: "", dirty: true,
+      outputKey: null, changesKey: null, outputHost: null, changesBox: null, changesInitialized: false, changesUserToggled: false
     }
   };
   pick(".job-id").textContent = job.id;
@@ -200,7 +202,21 @@ function timeline(section, job) {
     return;
   }
   const list = node("ol", "timeline");
-  for (const event of job.events) {
+  for (const entry of selectTimelineEvents(job.events)) {
+    if (entry.ellipsis) {
+      const item = node("li", "timeline-ellipsis");
+      item.setAttribute("aria-label", `已省略 ${entry.omitted} 条活动`);
+      const gap = node("span", "timeline-gap", "");
+      gap.setAttribute("aria-hidden", "true");
+      const mark = node("span", "track");
+      mark.setAttribute("aria-hidden", "true");
+      const label = node("span", "event ellipsis", `……（已省略 ${entry.omitted} 条）`);
+      label.title = `已省略中间 ${entry.omitted} 条活动`;
+      item.append(gap, mark, label);
+      list.append(item);
+      continue;
+    }
+    const event = entry.event;
     const item = node("li");
     const date = dateAt(event.time);
     const time = node("time", "", date ? clock.format(date) : "");
@@ -216,121 +232,130 @@ function timeline(section, job) {
   section.append(list);
 }
 
-function appendDiffLines(code, text) {
-  if (!text) return;
-  const lines = text.split("\n");
-  if (lines.length && lines[lines.length - 1] === "") lines.pop();
-  const fragment = document.createDocumentFragment();
-  for (const line of lines) {
-    let cls = "diff-line";
-    if (line.startsWith("diff --git ") || line.startsWith("index ") || line.startsWith("+++ ") || line.startsWith("--- ")) {
-      cls += " meta";
-    } else if (line.startsWith("@@")) {
-      cls += " hunk";
-    } else if (line.startsWith("+")) {
-      cls += " add";
-    } else if (line.startsWith("-")) {
-      cls += " del";
-    }
-    fragment.append(node("span", cls, line || " "));
-  }
-  code.append(fragment);
+const kindLabels = { add: "新增", del: "删除", mod: "修改" };
+
+function renderStatNumbers(container, added, removed) {
+  if (added > 0) container.append(node("span", "diff-add", "+" + tokenNumber.format(added)));
+  if (removed > 0) container.append(node("span", "diff-del", "-" + tokenNumber.format(removed)));
+  if (added === 0 && removed === 0) container.append(node("span", "diff-zero", "0"));
 }
 
-function diffDisclosure(job) {
+function createChangesBox(history) {
   const details = document.createElement("details");
-  details.className = "diff-disclosure";
+  details.className = "changes-box";
   const summary = document.createElement("summary");
-  summary.textContent = "查看代码变更";
-  const body = node("div", "diff-body");
-  const status = node("p", "notice diff-notice");
-  const code = node("pre", "diff-code");
-  code.hidden = true;
-  const more = node("button", "history-control diff-more", "继续加载");
-  more.type = "button";
-  more.hidden = true;
-  body.append(status, code, more);
-  details.append(summary, body);
-
-  let nextOffset = 0;
-  let loaded = false;
-  let pending = false;
-
-  async function load(offset) {
-    if (pending || !connection.online) return;
-    const epoch = connection.epoch;
-    pending = true;
-    status.textContent = offset ? "正在加载更多变更…" : "正在读取代码变更…";
-    status.classList.remove("error");
-    more.disabled = true;
-    try {
-      const data = await call("codex_diff", { job_id: job.id, offset });
-      if (epoch !== connection.epoch) return;
-      if (offset === 0) code.replaceChildren();
-      appendDiffLines(code, data?.diff || "");
-      code.hidden = !code.childElementCount;
-      loaded = true;
-      nextOffset = data?.next_offset ?? null;
-      more.hidden = nextOffset == null;
-      more.textContent = "继续加载";
-      status.textContent = !code.childElementCount
-        ? "暂无可展示的代码变更。"
-        : data?.source_truncated ? "变更较长，已截断保留前 256 KiB。" : "";
-    } catch (error) {
-      if (epoch === connection.epoch) {
-        status.textContent = "读取代码变更失败。" + (error.message || String(error));
-        status.classList.add("error");
-        more.hidden = false;
-        more.textContent = "重试读取";
-      }
-    } finally {
-      if (epoch === connection.epoch) {
-        pending = false;
-        more.disabled = false;
-      }
-    }
-  }
-
-  details.ontoggle = () => {
-    if (details.open && !loaded && !pending) void load(0);
+  summary.className = "changes-head";
+  summary.onclick = () => {
+    history.changesUserToggled = true;
   };
-  more.onclick = () => void load(nextOffset ?? 0);
-  return details;
+  const titleWrap = node("span", "changes-title-wrap");
+  const title = node("span", "changes-title", "变更范围");
+  const count = node("span", "changes-count");
+  titleWrap.append(title, count);
+  const totals = node("span", "diff-stats changes-totals");
+  summary.append(titleWrap, totals);
+
+  const body = node("div", "changes-body");
+  const list = node("ul", "changes-list");
+  const note = node("p", "changes-note");
+  note.hidden = true;
+  body.append(list, note);
+  details.append(summary, body);
+  return { details, count, totals, list, note };
 }
 
-function result(section, job, outputText) {
+function updateChangesBox(history, job) {
+  const summary = summarizeFileChanges(job.files, job.files_omitted);
+  const showBox = summary.totalFiles > 0 || Boolean(job.has_diff);
+  if (!showBox) {
+    if (history.changesBox?.details.isConnected) history.changesBox.details.remove();
+    return;
+  }
+  history.changesBox ??= createChangesBox(history);
+  const box = history.changesBox;
+  if (!history.changesInitialized && summary.totalFiles > 0) {
+    if (!history.changesUserToggled) box.details.open = !summary.defaultCollapsed;
+    history.changesInitialized = true;
+  } else if (!history.changesInitialized && !history.changesUserToggled) {
+    box.details.open = true;
+  }
+
+  box.count.textContent = summary.totalFiles
+    ? `${summary.totalFiles}${summary.omittedFiles ? `+${summary.omittedFiles}` : ""} 个文件`
+    : "代码变更";
+  box.totals.replaceChildren();
+  if (summary.hasLineStats) {
+    renderStatNumbers(box.totals, summary.totalAdded, summary.totalRemoved);
+  }
+  box.totals.hidden = !box.totals.childElementCount;
+
+  const fragment = document.createDocumentFragment();
+  for (const entry of summary.entries) {
+    const row = node("li", "change-row");
+    const left = node("span", "change-file");
+    const badge = node("span", "change-badge " + entry.tone, entry.badge);
+    badge.title = kindLabels[entry.tone] || entry.kind || "修改";
+    const path = node("code", "change-path", entry.path);
+    path.title = entry.path;
+    left.append(badge, path);
+
+    const right = node("span", "change-stat");
+    if (entry.added !== null && entry.removed !== null) {
+      const nums = node("span", "diff-stats");
+      renderStatNumbers(nums, entry.added, entry.removed);
+      right.append(nums);
+      if (entry.bars.add > 0 || entry.bars.del > 0) {
+        const bar = node("span", "diff-bar");
+        bar.setAttribute("aria-hidden", "true");
+        for (let i = 0; i < entry.bars.add; i++) bar.append(node("span", "bar-seg add"));
+        for (let i = 0; i < entry.bars.del; i++) bar.append(node("span", "bar-seg del"));
+        right.append(bar);
+      }
+    } else {
+      right.append(node("span", "change-kind " + entry.tone, kindLabels[entry.tone] || entry.kind || "修改"));
+    }
+    row.append(left, right);
+    fragment.append(row);
+  }
+  box.list.replaceChildren(fragment);
+  box.list.hidden = !summary.entries.length;
+
+  if (!summary.entries.length && job.has_diff) {
+    box.note.textContent = "检测到工作区代码变更（未记录逐文件统计）。";
+    box.note.hidden = false;
+  } else if (summary.omittedFiles > 0) {
+    box.note.textContent = `另有 ${summary.omittedFiles} 个变更文件未展示。`;
+    box.note.hidden = false;
+  } else {
+    box.note.textContent = "";
+    box.note.hidden = true;
+  }
+
+  if (!box.details.isConnected) history.result.append(box.details);
+}
+
+function updateHistoryOutput(history, card, job, outputText) {
+  history.outputHost ??= node("div", "history-output-host");
+  history.outputHost.replaceChildren();
+  if (card.error) history.outputHost.append(node("p", "notice error", "详情更新失败。" + card.error));
   if (outputText) {
     const output = node("div", "detail-section");
     output.append(node("h3", "", "输出"), node("pre", "", outputText));
-    section.append(output);
+    history.outputHost.append(output);
   }
   if (job.error) {
     const error = node("div", "detail-section");
     error.append(node("h3", "", "错误"), node("pre", "error", job.error));
-    section.append(error);
+    history.outputHost.append(error);
   }
-  if (job.files?.length) {
-    const files = node("div", "detail-section");
-    const list = node("ul", "files");
-    for (const file of job.files) {
-      const item = node("li");
-      const meta = node("span", "files-meta");
-      if (Number.isSafeInteger(file.added) && Number.isSafeInteger(file.removed)) {
-        const stats = node("span", "diff-stats");
-        stats.append(node("span", "diff-add", "+" + file.added), node("span", "diff-del", "-" + file.removed));
-        meta.append(stats);
-      }
-      meta.append(node("span", "file-kind", file.kind));
-      item.append(node("code", "", file.path), meta);
-      list.append(item);
+  if (history.outputHost.childElementCount) {
+    if (history.changesBox?.details.isConnected) {
+      history.result.insertBefore(history.outputHost, history.changesBox.details);
+    } else if (!history.outputHost.isConnected) {
+      history.result.prepend(history.outputHost);
     }
-    files.append(node("h3", "", "文件变更"), list);
-    if (job.has_diff) files.append(diffDisclosure(job));
-    section.append(files);
-  } else if (job.has_diff) {
-    const files = node("div", "detail-section");
-    files.append(node("h3", "", "代码变更"), diffDisclosure(job));
-    section.append(files);
+  } else if (history.outputHost.isConnected) {
+    history.outputHost.remove();
   }
 }
 
@@ -354,7 +379,9 @@ function renderMessage(message) {
   message.toggle.hidden = !collapsible;
   message.toggle.textContent = message.expanded ? "收起全文" : "展开全文";
   message.toggle.setAttribute("aria-expanded", String(message.expanded));
-  message.status.textContent = message.expanded ? message.error || (message.request ? "正在读取全文…" : "") : "";
+  message.status.textContent = message.expanded
+    ? message.error || (message.request ? "正在读取全文…" : message.pausedNotice || "")
+    : "";
   message.status.classList.toggle("error", !!message.error);
   message.retry.hidden = !message.expanded || !message.cursor || !!message.request;
   message.retry.textContent = message.reloadRequired ? "重新读取历史" : "继续读取全文";
@@ -376,7 +403,7 @@ function createMessage(card, role) {
   retry.type = toggle.type = "button";
   toggle.setAttribute("aria-controls", body.id);
   element.append(body, status, retry, toggle);
-  const message = { element, content, toggle, retry, status, role, expanded: false, request: null };
+  const message = { element, content, toggle, retry, status, role, expanded: false, request: null, pausedNotice: "" };
   toggle.onclick = () => {
     message.expanded = !message.expanded;
     renderMessage(message);
@@ -396,6 +423,8 @@ async function refreshMessage(card, message) {
   const request = {};
   message.request = request;
   message.error = "";
+  message.pausedNotice = "";
+  const startLength = message.text.length;
   const valid = () => epoch === connection.epoch && message.request === request && cards.get(card.job.id) === card;
   const visited = new Set();
   renderMessage(message);
@@ -408,6 +437,11 @@ async function refreshMessage(card, message) {
       if (typeof data?.text !== "string") throw new Error(data?.notice || "未收到全文内容。");
       message.text += data.text;
       message.cursor = data.next_cursor || null;
+      if (message.cursor && message.text.length - startLength >= MAX_AUTO_EXPAND_CHARS) {
+        message.pausedNotice = `已加载 ${tokenNumber.format(message.text.length)} 字符，点击“继续读取全文”加载更多。`;
+        renderMessage(message);
+        break;
+      }
       renderMessage(message);
     }
   } catch (error) {
@@ -448,6 +482,7 @@ function updateHistoryTurns(card) {
         message.chunked = chunked;
         message.cursor = item.more_cursor || null;
         message.error = "";
+        message.pausedNotice = "";
         message.reloadRequired = false;
         message.request = null;
       } else if (refreshedCursor && message.text === message.seed && !message.request) {
@@ -500,12 +535,15 @@ function renderHistory(card, job) {
   history.more.disabled = !!history.request || !connection.online;
   history.more.textContent = history.error ? history.nextPageFailed ? "重试加载更早消息" : "重试读取历史" : "加载更早消息";
   if (history.dirty) updateHistoryTurns(card);
-  const key = JSON.stringify([fallbackOutput, job.error, job.files, job.has_diff, job.diff_bytes, card.error]);
-  if (key !== history.resultKey) {
-    history.resultKey = key;
-    history.result.replaceChildren();
-    if (card.error) history.result.append(node("p", "notice error", "详情更新失败。" + card.error));
-    result(history.result, job, fallbackOutput);
+  const outputKey = JSON.stringify([fallbackOutput, job.error, card.error]);
+  if (outputKey !== history.outputKey) {
+    history.outputKey = outputKey;
+    updateHistoryOutput(history, card, job, fallbackOutput);
+  }
+  const changesKey = JSON.stringify([job.files || [], job.files_omitted || 0, Boolean(job.has_diff)]);
+  if (changesKey !== history.changesKey) {
+    history.changesKey = changesKey;
+    updateChangesBox(history, job);
   }
 }
 
@@ -720,10 +758,11 @@ const connection = new PanelConnection(app, {
     if (view === "settings") {
       if (recovered) await readSettings();
     } else {
-      for (const card of cards.values()) {
+      const snapshot = Array.from(cards.values());
+      await Promise.allSettled(snapshot.map(async card => {
         await refreshDetail(card);
         void refreshHistory(card);
-      }
+      }));
     }
   }
 });

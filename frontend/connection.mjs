@@ -11,6 +11,8 @@ export class PanelConnection {
     this.failures = 0;
     this.inflight = new Set();
     this.disposed = false;
+    this.closing = null;
+    this._epochSignal = null;
     app.onclose = () => {
       // connect() closes its own transport when the handshake fails.
       if (!this.linked || this.disposed) return;
@@ -20,10 +22,38 @@ export class PanelConnection {
     };
   }
 
+  _bumpEpoch() {
+    this.epoch++;
+    if (this._epochSignal) {
+      this._epochSignal.resolve();
+      this._epochSignal = null;
+    }
+  }
+
+  _waitEpoch() {
+    if (!this._epochSignal) {
+      let resolve;
+      const promise = new Promise(done => { resolve = done; });
+      this._epochSignal = { promise, resolve };
+    }
+    return this._epochSignal.promise;
+  }
+
+  _closeTransport() {
+    const closing = Promise.resolve()
+      .then(() => this.app.close())
+      .catch(() => {});
+    this.closing = closing;
+    return closing;
+  }
+
   async call(name, args, options, action = false) {
     const epoch = this.epoch;
     // Antigravity allows four tools/call per view. Reserve the fourth for a user action.
-    while (this.inflight.size >= (action ? 4 : 3)) await Promise.race(this.inflight);
+    while (this.inflight.size >= (action ? 4 : 3)) {
+      if (!this.linked || epoch !== this.epoch || this.disposed) throw new Error("连接已中断");
+      await Promise.race([...this.inflight, this._waitEpoch()]);
+    }
     if (!this.linked || epoch !== this.epoch || this.disposed) throw new Error("连接已中断");
     if (!action && !this.visible()) throw new Error("侧栏已隐藏");
     const request = this.app.callServerTool({ name, arguments: args }, options);
@@ -38,7 +68,7 @@ export class PanelConnection {
         if (error.code === "CONNECTION_CLOSED" && this.linked) {
           this.linked = false;
           this.offline(error);
-          this.closing = this.app.close();
+          this._closeTransport();
         } else if (error.code === "REQUEST_TIMEOUT" && this.online && !this.localTimeoutTools.includes(name)) {
           this.offline(error);
         }
@@ -52,7 +82,7 @@ export class PanelConnection {
   enterWaiting() {
     const changed = !this.waiting || this.online || this.failures > 0;
     if (this.online) {
-      this.epoch++;
+      this._bumpEpoch();
       this.busy = false;
       this.again = false;
     }
@@ -64,7 +94,7 @@ export class PanelConnection {
   }
 
   offline(error) {
-    this.epoch++;
+    this._bumpEpoch();
     this.online = false;
     this.waiting = false;
     this.busy = false;
@@ -94,7 +124,7 @@ export class PanelConnection {
     this.onState("正在重新连接…", false, false);
     if (this.linked) {
       this.linked = false;
-      this.closing = this.app.close();
+      this._closeTransport();
     }
     void this.sync();
   }
@@ -112,13 +142,16 @@ export class PanelConnection {
     try {
       if (!this.linked) {
         await this.closing;
-        if (epoch !== this.epoch) return;
+        if (epoch !== this.epoch || this.disposed) return;
         await this.app.connect(undefined, { timeout: 10000 });
-        if (epoch !== this.epoch) return;
+        if (epoch !== this.epoch || this.disposed) {
+          this._closeTransport();
+          return;
+        }
         this.linked = true;
       }
       const state = await this.readQueue();
-      if (epoch !== this.epoch) return;
+      if (epoch !== this.epoch || this.disposed) return;
       if (state?.waiting) {
         this.enterWaiting();
         return;
@@ -129,12 +162,12 @@ export class PanelConnection {
       if (recovering) this.onState("", false, false);
       await this.onSync(recovering);
     } catch (error) {
-      if (epoch === this.epoch && this.visible()) {
+      if (epoch === this.epoch && this.visible() && !this.disposed) {
         if (error?.code === "missing_conversation_id") this.enterWaiting();
         else this.offline(error);
       }
     } finally {
-      if (epoch === this.epoch) {
+      if (epoch === this.epoch && !this.disposed) {
         this.busy = false;
         if (this.again && this.visible()) {
           this.again = false;
@@ -148,8 +181,9 @@ export class PanelConnection {
 
   dispose() {
     this.disposed = true;
-    this.epoch++;
+    this.linked = false;
+    this._bumpEpoch();
     clearTimeout(this.timer);
-    void this.app.close();
+    void this._closeTransport();
   }
 }
