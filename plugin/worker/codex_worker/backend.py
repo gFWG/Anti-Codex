@@ -246,6 +246,8 @@ async def _open_thread(job, options):
         if not job.effort and isinstance(resolved_effort, str) and resolved_effort.strip():
             job.effort = resolved_effort.strip()
         job.health = "normal"
+        if hasattr(job, "persist"):
+            job.persist()
         yield thread, replay
 
 
@@ -317,6 +319,8 @@ async def _receive_turn(job, thread, turn, usage):
                     if to_model and getattr(event.payload, "thread_id", job.thread_id) == job.thread_id:
                         job.model = to_model
                         job.note(f"模型已切换为 {to_model}")
+                        if hasattr(job, "persist"):
+                            job.persist()
                 elif isinstance(event.payload, ThreadTokenUsageUpdatedNotification):
                     if event.payload.thread_id == job.thread_id and event.payload.turn_id == turn.id:
                         usage.observe(event.payload)
@@ -409,6 +413,8 @@ async def _execute(job, options):
         job.turn_id = turn.id
         job.status = "running"
         job.note("任务已开始")
+        if hasattr(job, "persist"):
+            job.persist()
         if replay is None:
             baseline = ZERO_USAGE
         else:

@@ -9,7 +9,7 @@ const healthLabels = { quiet: "长时间无新进展，Codex 仍响应", retryin
 const labels = {
   queued: "排队中", starting: "启动中", running: "运行中", cancelling: "正在取消",
   completed: "已完成", succeeded: "已完成", failed: "失败", error: "失败",
-  cancelled: "已取消", canceled: "已取消", timed_out: "已超时"
+  cancelled: "已取消", canceled: "已取消", timed_out: "已超时", interrupted: "已中断"
 };
 const clock = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
 const tokenNumber = new Intl.NumberFormat();
@@ -193,7 +193,10 @@ function updateCard(card, job) {
 
 function timeline(section, job) {
   if (!job.events?.length) {
-    section.append(node("p", "notice", "暂无活动。"));
+    const emptyText = job.restored
+      ? "此任务记录恢复自重启前，详细活动未保留；可在「历史」页查看 Codex 原生会话。"
+      : "暂无活动。";
+    section.append(node("p", "notice", emptyText));
     return;
   }
   const list = node("ol", "timeline");

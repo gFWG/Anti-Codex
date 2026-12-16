@@ -20,7 +20,10 @@ async def test_chat_defaults_apply_only_to_new_tasks_and_keep_explicit_overrides
         "model": "Custom-Model", "effort": "xhigh", "concurrency": 1, "default_timeout_sec": 120,
     }
     assert manager.settings("B") == original
-    assert manager.list("A", concurrency=2) == {"concurrency": 2, "jobs": []}
+    assert manager.configure("A", concurrency=2) == {
+        "model": "Custom-Model", "effort": "xhigh", "concurrency": 2, "default_timeout_sec": 120,
+    }
+    assert manager.list("A") == {"concurrency": 2, "jobs": []}
     with pytest.raises(ValueError):
         manager.configure("A", model="another-model", effort="low", concurrency=0)
     assert manager.settings("A") == {

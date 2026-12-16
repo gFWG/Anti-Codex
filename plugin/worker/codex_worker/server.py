@@ -16,7 +16,16 @@ from pydantic.json_schema import SkipJsonSchema
 from .backend import run_job
 from .catalog import ModelCatalog
 from .history import HistoryCursorExpired, read_history
-from .jobs import DEFAULT_SETTINGS, MAX_CONCURRENCY, MAX_JOBS, MAX_TIMEOUT_SEC, Manager
+from .jobs import (
+    DEFAULT_SETTINGS,
+    MAX_CHAT_JOBS,
+    MAX_CONCURRENCY,
+    MAX_JOBS,
+    MAX_TIMEOUT_SEC,
+    MAX_WAIT_SEC,
+    Manager,
+)
+from .store import StateStore
 
 
 manager = Manager(run_job)
@@ -100,6 +109,9 @@ async def lifespan(_server):
     # Stream, probe and steer can each block an SDK executor thread per job.
     # Threads start on demand. Keep spare capacity to interrupt and close.
     asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=3 * MAX_JOBS + 8))
+    store = StateStore.open_default()
+    if store is not None:
+        manager.attach_store(store)
     try:
         yield {}
     finally:
@@ -199,31 +211,32 @@ async def codex_run(
     sandbox: Literal["read-only", "workspace-write"] = "read-only",
     timeout_sec: Annotated[int, Field(ge=1, le=MAX_TIMEOUT_SEC)] | None = None,
     thread_id: str | None = None,
+    wait_sec: Annotated[float, Field(ge=0, le=MAX_WAIT_SEC)] = 0,
 ) -> dict:
-    """Queue a Codex task and return its Job ID immediately. Opt into workspace-write for edits.
-    New tasks use this chat's model and effort defaults when applicable. Pass a native
-    thread_id to continue a previous session. Timeout is a hard limit from dispatch.
-    Omit timeout_sec to use the chat default, initially 24 hours.
+    """Queue a Codex task and return its Job ID immediately when wait_sec is 0.
+    Opt into workspace-write for edits. New tasks use this chat's model and effort defaults
+    when applicable. Pass a native thread_id to continue a previous session. Timeout is a
+    hard limit from dispatch; omit timeout_sec to use the chat default (initially 24 hours).
+    Pass wait_sec (up to 120s) to wait synchronously for short tasks; if it does not finish
+    in time, returns the running job details without cancelling it.
     """
     chat = optional_chat_id(ctx)
     if chat is None:
         return missing_conversation_result()
-    return manager.submit(
+    return await manager.submit_and_wait(
         chat, prompt=prompt, cwd=cwd, title=title, model=model,
         effort=effort, sandbox=sandbox, timeout_sec=timeout_sec,
-        thread_id=thread_id,
+        thread_id=thread_id, wait_sec=wait_sec,
     )
 
 
-@mcp.tool(annotations=IDEMPOTENT_WRITE)
-async def codex_list(ctx: Context, concurrency: Annotated[int, Field(ge=1, le=MAX_CONCURRENCY, strict=True)] | None = None) -> dict:
-    """List compact job summaries. Optionally set this chat's concurrency (default 2)."""
+@mcp.tool(annotations=READ_ONLY)
+async def codex_list(ctx: Context) -> dict:
+    """List compact job summaries and current concurrency for this conversation."""
     chat = optional_chat_id(ctx)
     if chat is None:
-        if concurrency is None:
-            return waiting_queue_state()
-        return missing_conversation_result()
-    return manager.list(chat, concurrency=concurrency)
+        return waiting_queue_state()
+    return manager.list(chat)
 
 
 @mcp.tool(annotations=IDEMPOTENT_WRITE)
@@ -262,18 +275,34 @@ async def codex_models(ctx: Context, refresh: bool = True) -> dict:
 @mcp.tool(annotations=READ_ONLY)
 async def codex_result(
     ctx: Context,
-    job_id: str,
-    wait_sec: Annotated[float, Field(ge=0, le=60)] = 0,
+    job_id: Annotated[str, Field(min_length=1, max_length=64)] | None = None,
+    job_ids: Annotated[
+        list[Annotated[str, Field(min_length=1, max_length=64)]],
+        Field(min_length=1, max_length=MAX_CHAT_JOBS),
+    ] | None = None,
+    wait_sec: Annotated[float, Field(ge=0, le=MAX_WAIT_SEC)] = 0,
     include_events: bool = False,
     include_diff: bool = False,
     include_commands: bool = False,
 ) -> dict:
-    """Read a job's output, error, changed files, and live/final token usage.
-    Optionally wait for completion, or include recent events, bounded native unified diff,
-    or command execution summaries."""
+    """Wait for and read job output, error, changed files, and live/final token usage.
+    Pass exactly one of job_id (single job detail) or job_ids (wait until any watched job
+    finishes, returning ready details and pending summaries). wait_sec supports up to 120s.
+    include_diff and include_commands apply to single job_id queries only."""
     chat = optional_chat_id(ctx)
     if chat is None:
         return missing_conversation_result()
+    if (job_id is None) == (job_ids is None):
+        raise ValueError("Specify exactly one of job_id or job_ids")
+    if job_ids is not None:
+        return await manager.result_many(
+            chat,
+            job_ids,
+            wait_sec,
+            include_events=include_events,
+            include_diff=include_diff,
+            include_commands=include_commands,
+        )
     return await manager.result(
         chat,
         job_id,

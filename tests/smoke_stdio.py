@@ -24,7 +24,11 @@ async def smoke(root, data, work, discovery_only=False):
             "codex_history", "codex_diff",
         }, tools.keys()
         assert all(tool.annotations and tool.annotations.open_world_hint is False for tool in tools.values())
+        assert tools["codex_list"].annotations.read_only_hint is True
+        assert "concurrency" not in tools["codex_list"].input_schema["properties"]
         assert tools["codex_run"].input_schema["properties"]["timeout_sec"]["default"] is None
+        assert tools["codex_run"].input_schema["properties"]["wait_sec"]["maximum"] == 120
+        assert tools["codex_result"].input_schema["properties"]["wait_sec"]["maximum"] == 120
         assert "enum" not in json.dumps(tools["codex_run"].input_schema["properties"]["effort"])
         monitor_meta = tools["codex_monitor"].meta
         assert monitor_meta["com.google.antigravity/ui"]["entrypoints"][0]["type"] == "aux_pane"
@@ -94,8 +98,13 @@ async def smoke(root, data, work, discovery_only=False):
         assert await call("codex_settings", {"settings": defaults}) == {
             "model": model, "effort": defaults["effort"], "concurrency": 1, "default_timeout_sec": 600,
         }
-        assert (await call("codex_list", {"concurrency": 8}))["concurrency"] == 8
-        assert (await call("codex_list", {"concurrency": 1}))["concurrency"] == 1
+        assert await call("codex_settings", {"settings": {"concurrency": 8}}) == {
+            "model": model, "effort": defaults["effort"], "concurrency": 8, "default_timeout_sec": 600,
+        }
+        assert (await call("codex_list"))["concurrency"] == 8
+        assert await call("codex_settings", {"settings": {"concurrency": 1}}) == {
+            "model": model, "effort": defaults["effort"], "concurrency": 1, "default_timeout_sec": 600,
+        }
         assert await call("codex_settings", chat="B") == initial
         assert (await call("codex_list"))["concurrency"] == 1
         assert (await call("codex_list", chat="B")) == {"concurrency": 2, "jobs": []}

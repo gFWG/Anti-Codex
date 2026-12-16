@@ -22,11 +22,11 @@ async def test_slots_fifo_and_independent_chats(tmp_path):
     await asyncio.sleep(0)
     assert [x["status"] for x in m.list("a")["jobs"]] == ["running", "running", "queued"]
     assert (await m.result("b", other["id"]))["status"] == "running"
-    m.list("a", 1)
+    m.configure("a", concurrency=1)
     gates[jobs[0]["id"]].set()
     await asyncio.sleep(0)
     assert (await m.result("a", jobs[2]["id"]))["status"] == "queued"
-    m.list("a", 2)
+    m.configure("a", concurrency=2)
     await asyncio.sleep(0)
     assert (await m.result("a", jobs[2]["id"]))["status"] == "running"
     await m.shutdown()
@@ -41,13 +41,13 @@ async def test_eight_slots_and_lowering_concurrency_keep_running_jobs(tmp_path):
 
     manager = Manager(runner)
     try:
-        assert manager.list("chat", concurrency=8)["concurrency"] == 8
+        assert manager.configure("chat", concurrency=8)["concurrency"] == 8
         jobs = [manager.submit("chat", prompt=str(index), title=f"Task {index}", cwd=str(tmp_path)) for index in range(9)]
         await asyncio.sleep(0)
         assert [job["status"] for job in manager.list("chat")["jobs"]] == ["running"] * 8 + ["queued"]
         for invalid in (0, 9, True, 2.5):
             with pytest.raises(ValueError, match="integer from 1 to 8"):
-                manager.list("chat", concurrency=invalid)
+                manager.configure("chat", concurrency=invalid)
         manager.configure("chat", model=None, effort=None, concurrency=1)
         assert len(manager.active) == 8
         gates["0"].set()
@@ -115,7 +115,7 @@ async def test_cancel_startup_exception_and_validation(tmp_path):
     with pytest.raises(ValueError):
         m.submit("a", prompt="x", cwd="relative")
     with pytest.raises(ValueError):
-        m.list("a", 9)
+        m.configure("a", concurrency=9)
     await m.shutdown()
 
 
@@ -213,7 +213,7 @@ async def test_caps_eviction_and_file_deduplication(tmp_path):
     with pytest.raises(ValueError):
         await m.result("a", first["id"])
     for index in range(MAX_CHATS + 10):
-        m.list(f"chat-{index}", 2)
+        m.configure(f"chat-{index}", concurrency=2)
     assert len(m.queues) <= MAX_CHATS and len(m.preferences) <= MAX_CHATS
     await m.shutdown()
 
@@ -261,7 +261,7 @@ async def test_long_job_deadline_and_health_snapshot(tmp_path, monkeypatch):
         await gate.wait()
 
     manager = Manager(runner)
-    manager.list("chat", concurrency=1)
+    manager.configure("chat", concurrency=1)
     try:
         first = manager.submit("chat", prompt="slow", cwd=str(tmp_path))
         second = manager.submit("chat", prompt="queued", cwd=str(tmp_path), timeout_sec=1)
@@ -418,3 +418,148 @@ async def test_job_diff_stats_commands_and_non_completed_token_cleanup(tmp_path)
     assert (await m2.result("a", cjob["id"]))["token_usage"] is None
     await m.shutdown()
     await m2.shutdown()
+
+
+async def test_submit_and_wait_and_last_activity_age(tmp_path):
+    gate = asyncio.Event()
+
+    async def runner(job):
+        job.status = "running"
+        job.last_native_event_at = job.started_at
+        if job.prompt == "quick":
+            job.output = "fast-done"
+            return
+        await gate.wait()
+        job.output = "slow-done"
+
+    m = Manager(runner)
+    m.configure("a", concurrency=4)
+    try:
+        # Invalid wait_sec is rejected before queueing any job.
+        for bad in (-1, 121, True):
+            with pytest.raises(ValueError, match="wait_sec"):
+                await m.submit_and_wait("a", prompt="bad", cwd=str(tmp_path), wait_sec=bad)
+        assert m.list("a")["jobs"] == []
+
+        # wait_sec=0 returns summary immediately.
+        immediate = await m.submit_and_wait("a", prompt="quick", cwd=str(tmp_path), wait_sec=0)
+        assert "output" not in immediate
+        assert (await m.result("a", immediate["id"], 1))["output"] == "fast-done"
+
+        # wait_sec>0 returns full detail synchronously when finished in time.
+        synced = await m.submit_and_wait("a", prompt="quick", cwd=str(tmp_path), wait_sec=2)
+        assert synced["status"] == "completed"
+        assert synced["output"] == "fast-done"
+        assert synced["last_activity_age_sec"] is None
+
+        # wait_sec>0 returns running detail on timeout without cancelling job.
+        slow = await m.submit_and_wait("a", prompt="slow", cwd=str(tmp_path), wait_sec=0.05)
+        assert slow["status"] == "running"
+        assert isinstance(slow["last_activity_age_sec"], float)
+
+        # Cancelling the waiter does not cancel the underlying job.
+        waiter = asyncio.create_task(m.result("a", slow["id"], wait_sec=120))
+        await asyncio.sleep(0.02)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        assert m.get_job("a", slow["id"]).status == "running"
+
+        with pytest.raises(ValueError, match="wait_sec"):
+            await m.result("a", slow["id"], wait_sec=121)
+
+        gate.set()
+        done = await m.result("a", slow["id"], wait_sec=2)
+        assert done["status"] == "completed"
+        assert done["output"] == "slow-done"
+        assert done["last_activity_age_sec"] is None
+    finally:
+        await m.shutdown()
+
+
+async def test_result_many_first_completed_budget_and_cancellation(tmp_path):
+    from codex_worker.jobs import WAIT_ANY_OUTPUT_BYTES
+
+    gates = {}
+
+    async def runner(job):
+        job.status = "running"
+        gates[job.prompt] = asyncio.Event()
+        await gates[job.prompt].wait()
+        if job.prompt == "fail":
+            raise RuntimeError("boom")
+        job.output = "x" * (160 * 1024) if job.prompt.startswith("big") else f"out:{job.prompt}"
+
+    m = Manager(runner)
+    m.configure("a", concurrency=5)
+    try:
+        j1 = m.submit("a", prompt="slow1", cwd=str(tmp_path))
+        j2 = m.submit("a", prompt="fail", cwd=str(tmp_path))
+        j3 = m.submit("a", prompt="big1", cwd=str(tmp_path))
+        j4 = m.submit("a", prompt="big2", cwd=str(tmp_path))
+        j5 = m.submit("a", prompt="big3", cwd=str(tmp_path))
+        await asyncio.sleep(0)
+
+        # Reject invalid arguments before waiting.
+        for bad_ids in ([], "not-a-list", ["unknown"]):
+            with pytest.raises(ValueError):
+                await m.result_many("a", bad_ids)
+        with pytest.raises(ValueError, match="single job_id"):
+            await m.result_many("a", [j1["id"]], include_diff=True)
+        with pytest.raises(ValueError, match="single job_id"):
+            await m.result_many("a", [j1["id"]], include_commands=True)
+        with pytest.raises(ValueError, match="job not found"):
+            await m.result_many("other", [j1["id"]])
+
+        # Timeout returns empty ready and all pending.
+        timed = await m.result_many("a", [j1["id"], j2["id"], j1["id"]], wait_sec=0.02)
+        assert timed["timed_out"] is True
+        assert timed["ready"] == []
+        assert [item["id"] for item in timed["pending"]] == [j1["id"], j2["id"]]
+
+        # FIRST_COMPLETED returns as soon as any job terminates (including failure).
+        task = asyncio.create_task(m.result_many("a", [j1["id"], j2["id"]], wait_sec=5))
+        await asyncio.sleep(0.02)
+        gates["fail"].set()
+        first = await task
+        assert first["timed_out"] is False
+        assert [item["id"] for item in first["ready"]] == [j2["id"]]
+        assert first["ready"][0]["status"] == "failed"
+        assert [item["id"] for item in first["pending"]] == [j1["id"]]
+
+        # If any watched job is already terminal, returns immediately even with wait_sec=120.
+        immediate = await m.result_many("a", [j1["id"], j2["id"]], wait_sec=120)
+        assert [item["id"] for item in immediate["ready"]] == [j2["id"]]
+
+        # Cancelling caller waiter never cancels watched jobs.
+        waiter = asyncio.create_task(m.result_many("a", [j1["id"], j3["id"]], wait_sec=120))
+        await asyncio.sleep(0.02)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        assert m.get_job("a", j1["id"]).status == "running"
+
+        # Aggregate 256 KiB output budget caps combined outputs across ready jobs.
+        gates["big1"].set()
+        gates["big2"].set()
+        gates["big3"].set()
+        gates["slow1"].set()
+        await asyncio.gather(
+            m.result("a", j3["id"], 1),
+            m.result("a", j4["id"], 1),
+            m.result("a", j5["id"], 1),
+            m.result("a", j1["id"], 1),
+        )
+        batched = await m.result_many("a", [j1["id"], j3["id"], j4["id"], j5["id"]], wait_sec=0)
+        assert batched["timed_out"] is False
+        assert batched["pending"] == []
+        total_output_bytes = sum(len(item["output"].encode("utf-8")) for item in batched["ready"])
+        assert total_output_bytes <= WAIT_ANY_OUTPUT_BYTES
+        by_id = {item["id"]: item for item in batched["ready"]}
+        assert by_id[j1["id"]]["output"] == "out:slow1"
+        assert "output_truncated" not in by_id[j1["id"]]
+        assert by_id[j3["id"]]["output_truncated"] is True
+        assert by_id[j4["id"]]["output_truncated"] is True
+        assert by_id[j5["id"]]["output_truncated"] is True
+    finally:
+        await m.shutdown()

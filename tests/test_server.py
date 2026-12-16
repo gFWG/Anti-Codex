@@ -111,7 +111,7 @@ async def test_tool_annotations_and_app_visibility():
         "codex_diff": (True, False, True, False),
         "codex_models": (True, False, True, False),
         "codex_result": (True, False, True, False),
-        "codex_list": (False, False, True, False),
+        "codex_list": (True, False, True, False),
         "codex_settings": (False, False, True, False),
         "codex_cancel": (False, False, True, False),
         "codex_steer": (False, False, False, False),
@@ -121,6 +121,9 @@ async def test_tool_annotations_and_app_visibility():
         ann = tools[name].annotations
         assert ann is not None, name
         assert (ann.read_only_hint, ann.destructive_hint, ann.idempotent_hint, ann.open_world_hint) == (ro, dest, idem, ow), name
+    assert tools["codex_run"].input_schema["properties"]["wait_sec"]["maximum"] == 120
+    assert tools["codex_result"].input_schema["properties"]["wait_sec"]["maximum"] == 120
+    assert "concurrency" not in tools["codex_list"].input_schema["properties"]
     assert tools["codex_diff"].meta["ui"] == {
         "resourceUri": "ui://codex-worker/monitor.html",
         "visibility": ["app"],
@@ -222,7 +225,6 @@ async def test_tools_handle_missing_or_blank_conversation_id_without_masked_erro
             assert listed.is_error is False
             assert _parse_payload(listed) == EXPECTED_WAITING
 
-        _assert_missing_conversation(await session.call_tool("codex_list", {"concurrency": 4}))
         _assert_missing_conversation(await session.call_tool("codex_settings", {}))
         _assert_missing_conversation(await session.call_tool("codex_models", {"refresh": False}))
         _assert_missing_conversation(await session.call_tool("codex_result", {"job_id": "missing"}))
@@ -240,3 +242,92 @@ async def test_tools_handle_missing_or_blank_conversation_id_without_masked_erro
         bound_list = await session.call_tool("codex_list", {}, meta=chat_meta)
         assert bound_list.is_error is False
         assert _parse_payload(bound_list) == {"concurrency": 2, "jobs": []}
+
+
+async def test_codex_run_wait_sec_and_codex_result_single_or_batch(isolated_manager, tmp_path):
+    mgr, gates = isolated_manager
+    ctx = make_ctx("chat-batch")
+
+    synced = await server.codex_run(ctx, prompt="fast", cwd=str(tmp_path), wait_sec=2)
+    assert synced["status"] == "completed"
+    assert synced["output"] == "ran:None"
+
+    j1 = await server.codex_run(ctx, prompt="wait", cwd=str(tmp_path))
+    j2 = await server.codex_run(ctx, prompt="wait", cwd=str(tmp_path))
+    await asyncio.sleep(0)
+
+    with pytest.raises(ValueError, match="exactly one"):
+        await server.codex_result(ctx)
+    with pytest.raises(ValueError, match="exactly one"):
+        await server.codex_result(ctx, job_id=j1["id"], job_ids=[j2["id"]])
+
+    task = asyncio.create_task(server.codex_result(ctx, job_ids=[j1["id"], j2["id"]], wait_sec=5))
+    await asyncio.sleep(0.02)
+    gates[j2["id"]].set()
+    batch = await task
+    assert batch["timed_out"] is False
+    assert [item["id"] for item in batch["ready"]] == [j2["id"]]
+    assert [item["id"] for item in batch["pending"]] == [j1["id"]]
+
+    gates[j1["id"]].set()
+    await server.codex_result(ctx, job_id=j1["id"], wait_sec=2)
+
+
+async def test_stdio_persistence_across_server_restart(tmp_path):
+    import os
+    import sqlite3
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    chat_meta = {"antigravity.google/conversation_id": "chat-persist"}
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "codex_worker.server"],
+        env={**os.environ, "PLUGIN_DATA": str(tmp_path)},
+    )
+    async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as session:
+        await session.initialize()
+        updated = await session.call_tool(
+            "codex_settings",
+            {"settings": {"model": "gpt-6.3-astra", "effort": "persistent", "concurrency": 3, "default_timeout_sec": 300}},
+            meta=chat_meta,
+        )
+        assert not updated.is_error
+
+    # Simulate an ungraceful worker stop leaving an in-flight job row in state.db.
+    thread_uuid = "12345678-1234-1234-1234-123456789abc"
+    with sqlite3.connect(tmp_path / "state.db") as conn:
+        conn.execute(
+            """
+            INSERT INTO job_index (
+                id, chat, title, status, model, effort, cwd, sandbox, timeout_sec,
+                thread_id, turn_id, created_at, started_at, ended_at, last_event_at,
+                activity, error, token_usage_json, files_json, has_shell_commands,
+                command_count, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "inflight-1", "chat-persist", "Interrupted Job", "running", "gpt-6.3-astra", "persistent",
+                str(tmp_path), "workspace-write", 300.0, thread_uuid, "turn-9",
+                100.0, 101.0, None, 102.0, "正在执行命令", None, None, "[]", 0, 0, 102.0,
+            ),
+        )
+
+    async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as session:
+        await session.initialize()
+        settings = await session.call_tool("codex_settings", {}, meta=chat_meta)
+        assert _parse_payload(settings) == {
+            "model": "gpt-6.3-astra",
+            "effort": "persistent",
+            "concurrency": 3,
+            "default_timeout_sec": 300,
+        }
+        listed = await session.call_tool("codex_list", {}, meta=chat_meta)
+        data = _parse_payload(listed)
+        assert data["concurrency"] == 3
+        assert len(data["jobs"]) == 1
+        job = data["jobs"][0]
+        assert job["id"] == "inflight-1"
+        assert job["status"] == "interrupted"
+        assert job["restored"] is True
+        assert job["thread_id"] == thread_uuid

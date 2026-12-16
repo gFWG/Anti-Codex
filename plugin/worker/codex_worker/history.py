@@ -5,6 +5,8 @@ import asyncio
 from collections import OrderedDict
 from dataclasses import dataclass
 import json
+import os
+from pathlib import Path
 import secrets
 import sys
 from typing import TYPE_CHECKING
@@ -133,9 +135,10 @@ def _display_turn(turn: Turn | None, job: Job) -> _Turn:
     messages = _native_messages(turn) if turn is not None else []
     if not any(item.role == "user" for item in messages):
         original = job.initial_prompt if current else ""
+        missing_text = "重启前未保存提示词原文" if (current and getattr(job, "restored", False)) else "原文不可用"
         messages.insert(0, _Message(
             f"{turn_id}:input-unavailable" if not current else f"job:{job.id}:input",
-            "user", original or "原文不可用", fallback=True,
+            "user", original or missing_text, fallback=True,
         ))
     if current and job.output and not any(item.role == "assistant" for item in messages):
         messages.append(_Message(f"job:{job.id}:output", "assistant", job.output, fallback=True))
@@ -211,7 +214,8 @@ def _legacy_page(snapshot, job: Job, page: _Page) -> tuple[list[Turn], _Page | N
 
 
 async def _read_page(job: Job, page: _Page) -> tuple[list[Turn], _Page | None, bool]:
-    client = AsyncCodexClient(runtime.config(job.cwd))
+    cwd = job.cwd if Path(job.cwd).is_dir() else (os.environ.get("PLUGIN_DATA") or ".")
+    client = AsyncCodexClient(runtime.config(cwd))
     async with runtime.owned_client(client, entry_timeout=_READ_TIMEOUT) as reader:
         await reader.initialize()
         if not page.legacy:

@@ -6,10 +6,21 @@ import os
 import time
 import uuid
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-TERMINAL_MESSAGES = {"completed": "已完成", "failed": "运行失败", "cancelled": "已取消", "timed_out": "运行超时"}
+if TYPE_CHECKING:
+    from .store import PersistedJob
+
+TERMINAL_MESSAGES = {
+    "completed": "已完成",
+    "failed": "运行失败",
+    "cancelled": "已取消",
+    "timed_out": "运行超时",
+    "interrupted": "Worker 重启中断",
+}
 MAX_JOBS = 128
 MAX_CHAT_JOBS = 32
 MAX_CHATS = 128
@@ -18,11 +29,19 @@ MAX_FILES = 100
 MAX_COMMANDS = 50
 MAX_DIFF_BYTES = 256 * 1024
 RESULT_DIFF_BYTES = 128 * 1024
+WAIT_ANY_OUTPUT_BYTES = 256 * 1024
 MAX_OUTPUT = 100_000
 MAX_TIMEOUT_SEC = 86400
+MAX_WAIT_SEC = 120
 MAX_CONCURRENCY = 8
 STEER_ACK_TIMEOUT = 30
 _UNSET = object()
+
+
+def _validate_wait_sec(wait_sec: float) -> float:
+    if isinstance(wait_sec, bool) or not isinstance(wait_sec, (int, float)) or not 0 <= wait_sec <= MAX_WAIT_SEC:
+        raise ValueError(f"wait_sec must be between 0 and {MAX_WAIT_SEC}")
+    return float(wait_sec)
 
 
 def _truncate_utf8(text: str, max_bytes: int) -> tuple[str, bool]:
@@ -191,9 +210,57 @@ class Job:
     done: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     entered: bool = field(default=False, repr=False)
     cancel_reason: str | None = field(default=None, repr=False)
+    restored: bool = False
+    _on_persist: Callable[[Job], None] | None = field(default=None, repr=False)
 
     def __post_init__(self):
         self.initial_prompt = self.prompt
+
+    def persist(self):
+        if self._on_persist is not None:
+            self._on_persist(self)
+
+    def _last_activity_age_sec(self, now: float) -> float | None:
+        if self.done.is_set() or self.status in TERMINAL_MESSAGES:
+            return None
+        candidates = [t for t in (self.last_native_event_at, self.last_event_at) if t is not None]
+        anchor = max(candidates) if candidates else (self.started_at or self.created_at)
+        return round(max(0.0, now - anchor), 1)
+
+    @classmethod
+    def from_persisted(cls, record: PersistedJob) -> Job:
+        try:
+            path_key = _workspace(Path(record.cwd))
+        except OSError:
+            path_key = os.path.normcase(record.cwd)
+        job = cls(
+            id=record.id,
+            chat=record.chat,
+            prompt="",
+            cwd=record.cwd,
+            title=record.title,
+            model=record.model,
+            effort=record.effort,
+            sandbox=record.sandbox,
+            timeout_sec=record.timeout_sec,
+            thread_id=record.thread_id,
+            path_key=path_key,
+            turn_id=record.turn_id,
+            status=record.status,
+            token_usage=record.token_usage,
+            error=record.error,
+            files=list(record.files),
+            commands_omitted=record.command_count,
+            has_shell_commands=record.has_shell_commands,
+            created_at=record.created_at,
+            started_at=record.started_at,
+            ended_at=record.ended_at,
+            last_event_at=record.last_event_at,
+            activity=record.activity,
+            restored=True,
+        )
+        job.done.set()
+        return job
 
     def note(self, message):
         message = str(message)[:1000]
@@ -339,7 +406,8 @@ class Job:
         self.done.set()
 
     def summary(self) -> dict:
-        end = self.ended_at or time.time()
+        now = time.time()
+        end = self.ended_at or now
         fields = (
             "id", "title", "status", "model", "effort", "cwd", "sandbox",
             "thread_id", "turn_id", "created_at", "started_at", "ended_at",
@@ -348,6 +416,9 @@ class Job:
         result = {name: getattr(self, name) for name in fields}
         result["token_usage"] = self.token_usage
         result["elapsed_sec"] = max(0, end - self.started_at) if self.started_at else 0
+        result["last_activity_age_sec"] = self._last_activity_age_sec(now)
+        if self.restored:
+            result["restored"] = True
         return result
 
     def detail(self) -> dict:
@@ -379,12 +450,40 @@ DEFAULT_SETTINGS = ChatSettings()
 
 
 class Manager:
-    def __init__(self, runner):
+    def __init__(self, runner, store=None):
         self.runner = runner
         self.queues = {}
         self.preferences: dict[str, ChatSettings] = {}
+        self.chat_updated_at: dict[str, float] = {}
         self.active = []
         self.closed = False
+        self.store = None
+        if store is not None:
+            self.attach_store(store)
+
+    def attach_store(self, store) -> None:
+        self.store = store
+        loaded = store.load(max_chats=MAX_CHATS, max_chat_jobs=MAX_CHAT_JOBS, max_jobs=MAX_JOBS)
+        all_chats = sorted(
+            set(loaded.preferences) | set(loaded.jobs_by_chat),
+            key=lambda chat: loaded.chat_updated_at.get(chat, 0.0),
+            reverse=True,
+        )
+        for chat in all_chats:
+            if chat not in self.queues and len(self.queues) >= MAX_CHATS:
+                continue
+            if chat not in self.queues:
+                jobs = [Job.from_persisted(record) for record in loaded.jobs_by_chat.get(chat, [])]
+                for job in jobs:
+                    job._on_persist = self._persist_job
+                self.queues[chat] = jobs
+            if chat in loaded.preferences and chat not in self.preferences:
+                self.preferences[chat] = loaded.preferences[chat]
+            self.chat_updated_at.setdefault(chat, loaded.chat_updated_at.get(chat, 0.0))
+
+    def _persist_job(self, job: Job) -> None:
+        if self.store is not None:
+            self.store.save_job(job)
 
     def _chat(self, chat):
         return _text(chat, "chat", 512, True)
@@ -403,9 +502,18 @@ class Manager:
             reclaimable = [(key, jobs) for key, jobs in self.queues.items() if all(j.done.is_set() for j in jobs)]
             if not reclaimable:
                 raise ValueError("too many chats")
-            old_chat, _ = min(reclaimable, key=lambda entry: max((j.ended_at for j in entry[1]), default=0))
+            old_chat, _ = min(
+                reclaimable,
+                key=lambda entry: max(
+                    max((j.ended_at or 0 for j in entry[1]), default=0),
+                    self.chat_updated_at.get(entry[0], 0),
+                ),
+            )
             del self.queues[old_chat]
             self.preferences.pop(old_chat, None)
+            self.chat_updated_at.pop(old_chat, None)
+            if self.store is not None:
+                self.store.delete_chat(old_chat)
         self.queues[chat] = []
 
     def _evict(self, jobs):
@@ -413,6 +521,8 @@ class Manager:
         if old is None:
             raise ValueError("job queue is full")
         self.queues[old.chat].remove(old)
+        if self.store is not None:
+            self.store.delete_job(old.id)
 
     def submit(self, chat, *, prompt, cwd, title=None, model=None, effort=None, sandbox="read-only", timeout_sec=None, thread_id=None):
         if self.closed:
@@ -450,11 +560,54 @@ class Manager:
         all_jobs = [j for entries in self.queues.values() for j in entries]
         if len(all_jobs) >= MAX_JOBS:
             self._evict(all_jobs)
-        job = Job(uuid.uuid4().hex[:12], chat, prompt, cwd, title, model, effort, sandbox, timeout_sec, thread_id, _workspace(cwd_path))
+        job = Job(
+            uuid.uuid4().hex[:12], chat, prompt, cwd, title, model, effort, sandbox,
+            timeout_sec, thread_id, _workspace(cwd_path), _on_persist=self._persist_job,
+        )
         job.note("等待运行")
+        self.chat_updated_at[chat] = time.time()
         jobs.append(job)
         self._schedule()
+        if job.status == "queued":
+            self._persist_job(job)
         return job.summary()
+
+    async def submit_and_wait(
+        self,
+        chat,
+        *,
+        prompt,
+        cwd,
+        title=None,
+        model=None,
+        effort=None,
+        sandbox="read-only",
+        timeout_sec=None,
+        thread_id=None,
+        wait_sec=0,
+    ) -> dict:
+        wait = _validate_wait_sec(wait_sec)
+        summary = self.submit(
+            chat,
+            prompt=prompt,
+            cwd=cwd,
+            title=title,
+            model=model,
+            effort=effort,
+            sandbox=sandbox,
+            timeout_sec=timeout_sec,
+            thread_id=thread_id,
+        )
+        if not wait:
+            return summary
+        return await self.result(
+            chat,
+            summary["id"],
+            wait,
+            include_events=False,
+            include_diff=False,
+            include_commands=False,
+        )
 
     def _save_settings(self, chat, settings):
         concurrency = settings.concurrency
@@ -465,6 +618,10 @@ class Manager:
             raise ValueError(f"default_timeout_sec must be an integer from 1 to {MAX_TIMEOUT_SEC}")
         self._reserve_chat(chat)
         self.preferences[chat] = settings
+        now = time.time()
+        self.chat_updated_at[chat] = now
+        if self.store is not None:
+            self.store.save_settings(chat, settings, now)
         self._schedule()
 
     def settings(self, chat):
@@ -483,12 +640,9 @@ class Manager:
         self._save_settings(chat, settings)
         return asdict(settings)
 
-    def list(self, chat, concurrency=None):
+    def list(self, chat):
         chat = self._chat(chat)
         settings = self.preferences.get(chat, DEFAULT_SETTINGS)
-        if concurrency is not None:
-            settings = replace(settings, concurrency=concurrency)
-            self._save_settings(chat, settings)
         return {"concurrency": settings.concurrency, "jobs": [j.summary() for j in self.queues.get(chat, [])]}
 
     def _schedule(self):
@@ -510,6 +664,7 @@ class Manager:
                 continue
             self.active.append(job)
             job.status = "starting"
+            self._persist_job(job)
             job.task = asyncio.create_task(self._run(job))
             counts[job.chat] += 1
 
@@ -520,6 +675,7 @@ class Manager:
         if job.status == "queued":
             job.status = "cancelled"
             job.finish()
+            self._persist_job(job)
             self._schedule()
         elif job.entered and job.task and not job.task.done():
             job.task.cancel()
@@ -556,6 +712,8 @@ class Manager:
                 job.error = "Job timed out"
             self.active.remove(job)
             job.finish()
+            self.chat_updated_at[job.chat] = time.time()
+            self._persist_job(job)
             self._schedule()
 
     async def result(
@@ -569,11 +727,10 @@ class Manager:
         include_commands=False,
     ):
         job = self.get_job(chat, job_id)
-        if isinstance(wait_sec, bool) or not isinstance(wait_sec, (int, float)) or not 0 <= wait_sec <= 60:
-            raise ValueError("wait_sec must be between 0 and 60")
-        if wait_sec and not job.done.is_set():
+        wait = _validate_wait_sec(wait_sec)
+        if wait and not job.done.is_set():
             try:
-                await asyncio.wait_for(job.done.wait(), wait_sec)
+                await asyncio.wait_for(job.done.wait(), wait)
             except TimeoutError:
                 pass
         detail = job.detail()
@@ -587,6 +744,74 @@ class Manager:
             detail["diff"] = diff_text
             detail["diff_truncated"] = diff_truncated
         return detail
+
+    async def result_many(
+        self,
+        chat,
+        job_ids,
+        wait_sec=0,
+        *,
+        include_events=False,
+        include_diff=False,
+        include_commands=False,
+    ) -> dict:
+        chat = self._chat(chat)
+        if include_diff or include_commands:
+            raise ValueError("include_diff and include_commands are only supported for a single job_id")
+        wait = _validate_wait_sec(wait_sec)
+        if isinstance(job_ids, (str, bytes)) or not isinstance(job_ids, (list, tuple)):
+            raise ValueError("job_ids must be a non-empty list of job IDs")
+        cleaned_ids = []
+        for raw in job_ids:
+            cleaned_ids.append(_text(raw, "job_ids item", 64, True))
+        unique_ids = list(dict.fromkeys(cleaned_ids))
+        if not 1 <= len(unique_ids) <= MAX_CHAT_JOBS:
+            raise ValueError(f"job_ids must contain between 1 and {MAX_CHAT_JOBS} unique job IDs")
+
+        watched = [self.get_job(chat, jid) for jid in unique_ids]
+        if wait and all(not job.done.is_set() for job in watched):
+            waiters = [asyncio.create_task(job.done.wait()) for job in watched]
+            try:
+                await asyncio.wait(waiters, timeout=wait, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for waiter in waiters:
+                    if not waiter.done():
+                        waiter.cancel()
+                await asyncio.gather(*waiters, return_exceptions=True)
+
+        ready_jobs = [job for job in watched if job.done.is_set()]
+        pending_jobs = [job for job in watched if not job.done.is_set()]
+
+        ready = []
+        for job in ready_jobs:
+            detail = job.detail()
+            if not include_events:
+                detail.pop("events", None)
+            ready.append(detail)
+
+        if ready:
+            total_bytes = sum(len(item["output"].encode("utf-8")) for item in ready)
+            if total_bytes > WAIT_ANY_OUTPUT_BYTES:
+                remaining = WAIT_ANY_OUTPUT_BYTES
+                order = sorted(range(len(ready)), key=lambda idx: len(ready[idx]["output"].encode("utf-8")))
+                notice = "\n[output truncated]"
+                notice_bytes = len(notice.encode("utf-8"))
+                for pos, idx in enumerate(order):
+                    left = len(order) - pos
+                    share = remaining // left
+                    text = ready[idx]["output"]
+                    encoded_len = len(text.encode("utf-8"))
+                    if encoded_len <= share:
+                        remaining -= encoded_len
+                    else:
+                        head_budget = max(0, share - notice_bytes)
+                        sliced, _ = _truncate_utf8(text, head_budget)
+                        ready[idx]["output"] = sliced + notice
+                        ready[idx]["output_truncated"] = True
+                        remaining -= len(ready[idx]["output"].encode("utf-8"))
+
+        pending = [job.summary() for job in pending_jobs]
+        return {"ready": ready, "pending": pending, "timed_out": len(ready) == 0}
 
     async def cancel(self, chat, job_id):
         job = self.get_job(chat, job_id)
@@ -627,3 +852,5 @@ class Manager:
         for job in jobs:
             self._request_cancel(job, "cancelled")
         await asyncio.shield(asyncio.gather(*(job.done.wait() for job in jobs)))
+        if self.store is not None:
+            self.store.close()
