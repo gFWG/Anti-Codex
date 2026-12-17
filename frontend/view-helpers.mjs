@@ -3,6 +3,25 @@ export const ACTIVITY_TAIL_COUNT = 6;
 export const CHANGES_COLLAPSE_THRESHOLD = 5;
 export const MAX_AUTO_EXPAND_CHARS = 256 * 1024;
 
+export function classifyCommand(cmd) {
+  const status = String(cmd?.status ?? "");
+  const code = cmd?.exit_code;
+  if (status === "inProgress") {
+    return { state: "running", prefix: "Running ", badge: "" };
+  }
+  if (status === "declined") {
+    return { state: "fail", prefix: "Failed ", badge: "declined" };
+  }
+  if (status === "failed" || (typeof code === "number" && Number.isFinite(code) && code !== 0)) {
+    return {
+      state: "fail",
+      prefix: "Failed ",
+      badge: typeof code === "number" && Number.isFinite(code) ? "code " + code : "failed",
+    };
+  }
+  return { state: "ok", prefix: "Ran ", badge: "" };
+}
+
 export function selectTimelineEvents(events, head = ACTIVITY_HEAD_COUNT, tail = ACTIVITY_TAIL_COUNT) {
   if (!Array.isArray(events) || !events.length) return [];
   const limit = head + tail;

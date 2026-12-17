@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { setImmediate as flush } from "node:timers/promises";
 import test from "node:test";
 import { PanelConnection } from "../frontend/connection.mjs";
-import { fitFileAndDir, fitMiddlePath, selectTimelineEvents, summarizeFileChanges, toRelativePath } from "../frontend/view-helpers.mjs";
+import { classifyCommand, fitFileAndDir, fitMiddlePath, selectTimelineEvents, summarizeFileChanges, toRelativePath } from "../frontend/view-helpers.mjs";
 
 function setup(t, app, overrides = {}) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -385,4 +385,31 @@ test("fitFileAndDir keeps filename first and middle-truncates directory before f
   assert.ok(veryNarrow.file.includes("..."));
   assert.ok(veryNarrow.file.endsWith(".py"));
   assert.ok(measure(veryNarrow.file) <= 120);
+});
+
+test("classifyCommand maps command status and exit_code into running/ok/fail", () => {
+  assert.deepEqual(
+    classifyCommand({ command: "pytest", status: "inProgress", exit_code: null }),
+    { state: "running", prefix: "Running ", badge: "" },
+  );
+  assert.deepEqual(
+    classifyCommand({ command: "pytest", status: "completed", exit_code: 0 }),
+    { state: "ok", prefix: "Ran ", badge: "" },
+  );
+  assert.deepEqual(
+    classifyCommand({ command: "pytest", status: "completed", exit_code: null }),
+    { state: "ok", prefix: "Ran ", badge: "" },
+  );
+  assert.deepEqual(
+    classifyCommand({ command: "ls /bad", status: "failed", exit_code: 2 }),
+    { state: "fail", prefix: "Failed ", badge: "code 2" },
+  );
+  assert.deepEqual(
+    classifyCommand({ command: "rm -rf /", status: "declined", exit_code: null }),
+    { state: "fail", prefix: "Failed ", badge: "declined" },
+  );
+  assert.deepEqual(
+    classifyCommand({ command: "false", status: "completed", exit_code: 1 }),
+    { state: "fail", prefix: "Failed ", badge: "code 1" },
+  );
 });

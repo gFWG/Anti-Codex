@@ -1,6 +1,6 @@
 import { App, applyDocumentTheme, applyHostStyleVariables, applyHostFonts } from "@modelcontextprotocol/ext-apps";
 import { PanelConnection } from "./connection.mjs";
-import { MAX_AUTO_EXPAND_CHARS, fitFileAndDir, selectTimelineEvents, summarizeFileChanges } from "./view-helpers.mjs";
+import { MAX_AUTO_EXPAND_CHARS, classifyCommand, fitFileAndDir, selectTimelineEvents, summarizeFileChanges } from "./view-helpers.mjs";
 
 const app = new App({ name: "Codex Worker", version: "1.0.0" }, {}, { autoResize: false });
 const $ = id => document.getElementById(id);
@@ -12,7 +12,6 @@ const labels = {
   completed: "已完成", succeeded: "已完成", failed: "失败", error: "失败",
   cancelled: "已取消", canceled: "已取消", timed_out: "已超时", interrupted: "已中断"
 };
-const clock = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
 const tokenNumber = new Intl.NumberFormat();
 const custom = ":custom";
 let view = "tasks";
@@ -104,6 +103,7 @@ function createCard(job) {
     article, title, detail, cancel, detailButtons, job,
     status: pick(".status"), duration: pick(".duration"), divider: pick(".duration-divider"),
     tab: "activity", data: null, error: "", pending: false, terminal: false, dirty: false, cancelling: false,
+    expandedCommands: new Set(),
     history: {
       jobId: job.id,
       list: pick(".history-turns"), status: pick(".history-notice"), more: pick(".history-more"), result: pick(".history-result"),
@@ -198,41 +198,69 @@ function updateCard(card, job) {
   healthNote.hidden = !message;
 }
 
-function timeline(section, job) {
-  if (!job.events?.length) {
+function renderActivity(card, section, job) {
+  const commands = Array.isArray(job.commands) ? job.commands : [];
+  if (!commands.length) {
+    if (activeStatuses.has(job.status)) {
+      const statusRow = node("div", "activity-status");
+      const dot = node("span", "cmd-dot running");
+      dot.setAttribute("aria-hidden", "true");
+      statusRow.append(dot, node("span", "", job.activity || "正在运行"));
+      section.append(statusRow);
+      return;
+    }
     const emptyText = job.restored
       ? "此任务记录恢复自重启前，详细活动未保留；可在「历史」页查看 Codex 原生会话。"
       : "暂无活动。";
     section.append(node("p", "notice", emptyText));
     return;
   }
-  const list = node("ol", "timeline");
-  for (const entry of selectTimelineEvents(job.events)) {
+
+  const list = node("ol", "activity-list");
+  if (job.commands_omitted > 0) {
+    const omittedItem = node("li", "activity-ellipsis", `……（已省略 ${job.commands_omitted} 条）`);
+    omittedItem.setAttribute("aria-label", `已省略更早的 ${job.commands_omitted} 条命令`);
+    list.append(omittedItem);
+  }
+
+  for (const entry of selectTimelineEvents(commands.map((cmd, idx) => ({ cmd, idx })))) {
     if (entry.ellipsis) {
-      const item = node("li", "timeline-ellipsis");
-      item.setAttribute("aria-label", `已省略 ${entry.omitted} 条活动`);
-      const gap = node("span", "timeline-gap", "");
-      gap.setAttribute("aria-hidden", "true");
-      const mark = node("span", "track");
-      mark.setAttribute("aria-hidden", "true");
-      const label = node("span", "event ellipsis", `……（已省略 ${entry.omitted} 条）`);
-      label.title = `已省略中间 ${entry.omitted} 条活动`;
-      item.append(gap, mark, label);
-      list.append(item);
+      const omittedItem = node("li", "activity-ellipsis", `……（已省略 ${entry.omitted} 条）`);
+      omittedItem.setAttribute("aria-label", `已省略中间 ${entry.omitted} 条命令`);
+      omittedItem.title = `已省略中间 ${entry.omitted} 条命令`;
+      list.append(omittedItem);
       continue;
     }
-    const event = entry.event;
-    const item = node("li");
-    const date = dateAt(event.time);
-    const time = node("time", "", date ? clock.format(date) : "");
-    if (date) {
-      time.dateTime = date.toISOString();
-      time.title = date.toLocaleString();
+    const { cmd, idx } = entry.event;
+    const { state, prefix, badge } = classifyCommand(cmd);
+    const expanded = card.expandedCommands.has(idx);
+    const commandText = String(cmd?.command ?? "");
+
+    const li = node("li");
+    const btn = node("button", "activity-cmd");
+    btn.type = "button";
+    btn.title = commandText;
+    btn.setAttribute("aria-expanded", String(expanded));
+
+    const main = node("span", "activity-cmd-main");
+    const dot = node("span", "cmd-dot " + state);
+    dot.setAttribute("aria-hidden", "true");
+    const text = node("span", "cmd-text " + state + (expanded ? " expanded" : ""), prefix + commandText);
+    main.append(dot, text);
+    btn.append(main);
+
+    if (badge) {
+      btn.append(node("span", "cmd-code", badge));
     }
-    const mark = node("span", "track");
-    mark.setAttribute("aria-hidden", "true");
-    item.append(time, mark, node("span", "event", event.text));
-    list.append(item);
+
+    btn.onclick = () => {
+      if (card.expandedCommands.has(idx)) card.expandedCommands.delete(idx);
+      else card.expandedCommands.add(idx);
+      renderDetail(card);
+    };
+
+    li.append(btn);
+    list.append(li);
   }
   section.append(list);
 }
@@ -848,7 +876,7 @@ function renderDetail(card) {
   if (card.tab === "info") runInfo(part, job, !!card.data && (!active || job.token_usage != null), active);
   else if (card.error && !card.data) part.append(node("p", "notice error", card.error));
   else if (!card.data) part.append(node("p", "notice", "正在读取详情…"));
-  else if (card.tab === "activity") timeline(part, job);
+  else if (card.tab === "activity") renderActivity(card, part, job);
   if (card.error && card.data) part.prepend(node("p", "notice error", "详情更新失败，显示上次结果。" + card.error));
 }
 
@@ -858,7 +886,7 @@ async function refreshDetail(card) {
   card.pending = true;
   const version = revision;
   try {
-    const detail = await call("codex_result", { job_id: card.job.id, wait_sec: 0, include_events: true });
+    const detail = await call("codex_result", { job_id: card.job.id, wait_sec: 0, include_commands: true });
     if (epoch !== connection.epoch || version !== revision || !cards.has(card.job.id)) return;
     card.data = detail;
     card.error = "";

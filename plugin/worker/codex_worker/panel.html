@@ -81,19 +81,26 @@
     .detail-nav button { padding: 5px 4px; border: 1px solid transparent; border-radius: 5px; background: transparent; color: var(--muted); font-size: 12px; }
     .detail-nav button[aria-pressed="true"] { background: var(--surface); color: var(--ink); border-color: var(--line); font-weight: 650; }
     .detail-content { padding: 11px 14px 14px; overflow-wrap: anywhere; }
-    .timeline { list-style: none; margin: 0; padding: 0; }
-    .timeline li { display: grid; grid-template-columns: minmax(58px, max-content) 12px minmax(0, 1fr); gap: 7px; }
-    .timeline li:not(:last-child) { min-height: 29px; }
-    .timeline time { padding-top: 1px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
-    .track { position: relative; }
-    .track::before { position: absolute; top: 6px; left: 2px; content: ""; width: 8px; height: 8px; border: 2px solid var(--muted); border-radius: 50%; background: var(--surface); }
-    .timeline li:not(:last-child) .track::after { position: absolute; top: 14px; bottom: -6px; left: 5.5px; content: ""; width: 1px; background: var(--line); }
-    .timeline li.timeline-ellipsis { min-height: 24px; align-items: center; }
-    .timeline li.timeline-ellipsis .track::before { top: 4px; left: 3px; width: 6px; height: 6px; border: 1.5px dashed var(--muted); background: var(--bg); }
-    .timeline li.timeline-ellipsis .track::after { top: 11px; border-left: 1px dashed var(--line); background: transparent; width: 0; }
-    .timeline li.timeline-ellipsis .event.ellipsis { color: var(--muted); font-size: 12px; letter-spacing: .04em; }
-    .timeline li:last-child .track::before { border-color: var(--status-color); background: var(--status-color); }
-    .timeline li:last-child .event { font-weight: 650; }
+    .activity-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+    .activity-cmd { width: 100%; display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; padding: 4px 6px; border: 0; border-radius: 6px; background: transparent; text-align: left; }
+    .activity-cmd:hover { background: var(--fill); }
+    .activity-cmd-main { display: flex; align-items: flex-start; gap: 7px; min-width: 0; flex: 1; }
+    .cmd-dot { width: 6px; height: 6px; margin-top: 6px; flex: 0 0 6px; border-radius: 50%; }
+    .cmd-dot.running { background: var(--accent); }
+    .cmd-dot.ok { background: var(--ok); }
+    .cmd-dot.fail { background: var(--danger); }
+    @media (prefers-reduced-motion: no-preference) {
+      .cmd-dot.running { animation: pulse 1.4s ease-in-out infinite; }
+      @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+    }
+    .cmd-text { min-width: 0; flex: 1; font-size: 12px; line-height: 1.5; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .cmd-text.running { color: var(--ink); font-weight: 500; }
+    .cmd-text.ok, .cmd-text.fail { color: var(--muted); }
+    .cmd-text.expanded { white-space: pre-wrap; overflow-wrap: anywhere; text-overflow: clip; }
+    .cmd-code { flex: none; font: 500 12px/1.5 ui-monospace, Consolas, monospace; font-variant-numeric: tabular-nums; color: var(--danger); }
+    .activity-ellipsis { padding: 3px 6px 3px 19px; color: var(--muted); font-size: 12px; letter-spacing: .04em; }
+    .activity-status { display: inline-flex; align-items: center; gap: 7px; padding: 4px 6px; font-size: 12px; color: var(--ink); }
+    .activity-status .cmd-dot { margin-top: 0; }
     .detail-section + .detail-section { border-top: 1px solid var(--line); margin-top: 10px; padding-top: 9px; }
     .detail-section h3 { color: var(--muted); font-size: 12px; margin-bottom: 4px; }
     .detail-section pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 250px; overflow: auto; }
@@ -305,7 +312,7 @@
           <button type="button" data-detail="info" aria-pressed="false">运行信息</button>
         </nav>
         <div class="detail-content">
-          <section data-part="activity" aria-label="活动时间轴"></section>
+          <section data-part="activity" aria-label="活动"></section>
           <section data-part="history" aria-label="历史" hidden>
             <p class="notice history-notice" role="status"></p>
             <button type="button" class="history-control history-more" hidden>加载更早消息</button>
