@@ -13,21 +13,30 @@ from codex_worker.jobs import Manager
 
 async def test_chat_defaults_apply_only_to_new_tasks_and_keep_explicit_overrides(tmp_path):
     manager = Manager(AsyncMock())
-    original = {"model": None, "effort": None, "concurrency": 2, "default_timeout_sec": 86400}
+    original = {
+        "model": None,
+        "effort": None,
+        "service_tier": None,
+        "default_sandbox": "read-only",
+        "default_ephemeral": False,
+        "review_ephemeral": True,
+        "concurrency": 2,
+        "default_timeout_sec": 86400,
+    }
     assert manager.settings("A") == original
     assert not manager.queues
     assert manager.configure("A", model="Custom-Model", effort="xhigh", concurrency=1, default_timeout_sec=120) == {
-        "model": "Custom-Model", "effort": "xhigh", "concurrency": 1, "default_timeout_sec": 120,
+        **original, "model": "Custom-Model", "effort": "xhigh", "concurrency": 1, "default_timeout_sec": 120,
     }
     assert manager.settings("B") == original
     assert manager.configure("A", concurrency=2) == {
-        "model": "Custom-Model", "effort": "xhigh", "concurrency": 2, "default_timeout_sec": 120,
+        **original, "model": "Custom-Model", "effort": "xhigh", "concurrency": 2, "default_timeout_sec": 120,
     }
     assert manager.list("A") == {"concurrency": 2, "jobs": []}
     with pytest.raises(ValueError):
         manager.configure("A", model="another-model", effort="low", concurrency=0)
     assert manager.settings("A") == {
-        "model": "Custom-Model", "effort": "xhigh", "concurrency": 2, "default_timeout_sec": 120,
+        **original, "model": "Custom-Model", "effort": "xhigh", "concurrency": 2, "default_timeout_sec": 120,
     }
 
     cases = [
@@ -57,11 +66,64 @@ async def test_chat_defaults_apply_only_to_new_tasks_and_keep_explicit_overrides
         )
         # Partial configure keeps untouched settings intact.
         assert manager.configure("A", effort="persistent") == {
-            "model": None, "effort": "persistent", "concurrency": 2, "default_timeout_sec": 86400,
+            **original, "effort": "persistent", "concurrency": 2, "default_timeout_sec": 86400,
         }
         assert manager.configure("A", concurrency=5) == {
-            "model": None, "effort": "persistent", "concurrency": 5, "default_timeout_sec": 86400,
+            **original, "effort": "persistent", "concurrency": 5, "default_timeout_sec": 86400,
         }
+    finally:
+        await manager.shutdown()
+
+
+async def test_new_chat_defaults_for_service_tier_sandbox_and_ephemeral(tmp_path):
+    manager = Manager(AsyncMock())
+    try:
+        with pytest.raises(ValueError, match="service_tier"):
+            manager.configure("A", service_tier="priority")
+        with pytest.raises(ValueError, match="default_sandbox"):
+            manager.configure("A", default_sandbox="danger-full-access")
+        with pytest.raises(ValueError, match="default_ephemeral"):
+            manager.configure("A", default_ephemeral="yes")
+        with pytest.raises(ValueError, match="review_ephemeral"):
+            manager.configure("A", review_ephemeral=0)
+
+        configured = manager.configure(
+            "A",
+            service_tier="fast",
+            default_sandbox="workspace-write",
+            default_ephemeral=True,
+            review_ephemeral=False,
+        )
+        assert configured["service_tier"] == "fast"
+        assert configured["default_sandbox"] == "workspace-write"
+        assert configured["default_ephemeral"] is True
+        assert configured["review_ephemeral"] is False
+
+        default_run = manager.submit("A", prompt="auto", cwd=str(tmp_path))
+        assert (default_run["service_tier"], default_run["sandbox"], default_run["ephemeral"]) == (
+            "fast", "workspace-write", True,
+        )
+
+        explicit_run = manager.submit(
+            "A", prompt="explicit", cwd=str(tmp_path), sandbox="read-only", ephemeral=False, service_tier="flex",
+        )
+        assert (explicit_run["service_tier"], explicit_run["sandbox"], explicit_run["ephemeral"]) == (
+            "flex", "read-only", False,
+        )
+
+        resumed_run = manager.submit(
+            "A", prompt="resume", cwd=str(tmp_path), thread_id="12345678-1234-1234-1234-123456789abc",
+        )
+        assert resumed_run["ephemeral"] is False
+        assert "service_tier" not in resumed_run
+
+        default_rev = manager.submit_review("A", cwd=str(tmp_path))
+        assert (default_rev["sandbox"], default_rev["ephemeral"], default_rev["service_tier"]) == (
+            "read-only", False, "fast",
+        )
+
+        explicit_rev = manager.submit_review("A", cwd=str(tmp_path), ephemeral=True)
+        assert explicit_rev["ephemeral"] is True
     finally:
         await manager.shutdown()
 
@@ -145,14 +207,17 @@ async def test_catalog_shares_concurrent_refresh_and_retains_cache_on_failure(mo
 async def test_codex_defaults_reads_codex_home_toml_and_handles_missing_or_invalid(monkeypatch, tmp_path):
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
     cache = catalog.ModelCatalog()
-    assert cache.codex_defaults() == {"model": None, "effort": None}
+    assert cache.codex_defaults() == {"model": None, "effort": None, "service_tier": None}
 
     config_file = tmp_path / "config.toml"
-    config_file.write_text('model = "gpt-6.1-terra"\nmodel_reasoning_effort = "high"\n', encoding="utf-8")
-    assert cache.codex_defaults() == {"model": "gpt-6.1-terra", "effort": "high"}
+    config_file.write_text(
+        'model = "gpt-6.1-terra"\nmodel_reasoning_effort = "high"\nservice_tier = "fast"\n',
+        encoding="utf-8",
+    )
+    assert cache.codex_defaults() == {"model": "gpt-6.1-terra", "effort": "high", "service_tier": "fast"}
 
     config_file.write_text("not = [valid toml", encoding="utf-8")
-    assert cache.codex_defaults() == {"model": None, "effort": None}
+    assert cache.codex_defaults() == {"model": None, "effort": None, "service_tier": None}
 
 
 async def test_catalog_shutdown_cancels_refresh(monkeypatch):

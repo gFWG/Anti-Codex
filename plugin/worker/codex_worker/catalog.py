@@ -19,18 +19,19 @@ def _clean_str(value) -> str | None:
 
 
 def _read_local_codex_defaults() -> dict[str, str | None]:
-    """Read top-level model and reasoning effort from local Codex config.toml."""
+    """Read top-level model, reasoning effort, and service tier from local Codex config.toml."""
     codex_home = _clean_str(os.environ.get("CODEX_HOME"))
     config_path = (Path(codex_home) if codex_home else Path.home() / ".codex") / "config.toml"
     try:
         data = tomllib.loads(config_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError):
-        return {"model": None, "effort": None}
+        return {"model": None, "effort": None, "service_tier": None}
     if not isinstance(data, dict):
-        return {"model": None, "effort": None}
+        return {"model": None, "effort": None, "service_tier": None}
     return {
         "model": _clean_str(data.get("model")),
         "effort": _clean_str(data.get("model_reasoning_effort")),
+        "service_tier": _clean_str(data.get("service_tier")),
     }
 
 

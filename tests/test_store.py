@@ -42,7 +42,17 @@ async def test_persist_and_reload_settings_and_jobs_across_restarts(tmp_path):
 
     store1 = StateStore(db_path)
     m1 = Manager(runner, store=store1)
-    m1.configure("chat-A", model="gpt-6.3-astra", effort="persistent", concurrency=4, default_timeout_sec=600)
+    m1.configure(
+        "chat-A",
+        model="gpt-6.3-astra",
+        effort="persistent",
+        service_tier="fast",
+        default_sandbox="workspace-write",
+        default_ephemeral=True,
+        review_ephemeral=False,
+        concurrency=4,
+        default_timeout_sec=600,
+    )
     done_job = m1.submit("chat-A", prompt="secret prompt", cwd=str(tmp_path), title="Done Task", sandbox="workspace-write")
     detail = await m1.result("chat-A", done_job["id"], 1, include_diff=True, include_commands=True)
     assert detail["status"] == "completed"
@@ -79,6 +89,10 @@ async def test_persist_and_reload_settings_and_jobs_across_restarts(tmp_path):
     assert m2.settings("chat-A") == {
         "model": "gpt-6.3-astra",
         "effort": "persistent",
+        "service_tier": "fast",
+        "default_sandbox": "workspace-write",
+        "default_ephemeral": True,
+        "review_ephemeral": False,
         "concurrency": 4,
         "default_timeout_sec": 600,
     }
@@ -266,7 +280,9 @@ async def test_v1_to_v2_migration_and_p3_metadata_persistence(tmp_path):
 
     store = StateStore(db_path)
     with sqlite3.connect(db_path) as raw:
-        assert raw.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == 3
+        settings_cols = {r[1] for r in raw.execute("PRAGMA table_info(chat_settings)").fetchall()}
+        assert {"service_tier", "default_sandbox", "default_ephemeral", "review_ephemeral"}.issubset(settings_cols)
         cols = {r[1] for r in raw.execute("PRAGMA table_info(job_index)").fetchall()}
         assert {"ephemeral", "forked_from_thread_id", "job_kind"}.issubset(cols)
 
@@ -276,7 +292,16 @@ async def test_v1_to_v2_migration_and_p3_metadata_persistence(tmp_path):
         job.turn_id = "turn-new"
 
     mgr = Manager(runner, store=store)
-    assert mgr.settings("chat-v1")["concurrency"] == 3
+    assert mgr.settings("chat-v1") == {
+        "model": "gpt-6",
+        "effort": "high",
+        "service_tier": None,
+        "default_sandbox": "read-only",
+        "default_ephemeral": False,
+        "review_ephemeral": True,
+        "concurrency": 3,
+        "default_timeout_sec": 600,
+    }
     legacy_job = mgr.get_job("chat-v1", "legacy-1")
     assert (legacy_job.ephemeral, legacy_job.forked_from_thread_id, legacy_job.job_kind) == (False, None, "turn")
 
@@ -335,7 +360,10 @@ def test_exclusive_lock_preserves_database(tmp_path):
     StateStore(path).close()
     raw = sqlite3.connect(path, isolation_level=None)
     try:
-        raw.execute("INSERT INTO chat_settings VALUES ('saved', NULL, NULL, 3, 600, 1)")
+        raw.execute(
+            "INSERT INTO chat_settings (chat, model, effort, concurrency, default_timeout_sec, updated_at) "
+            "VALUES ('saved', NULL, NULL, 3, 600, 1)"
+        )
         raw.execute("BEGIN EXCLUSIVE")
         with pytest.raises(sqlite3.OperationalError, match="locked"):
             StateStore(path)

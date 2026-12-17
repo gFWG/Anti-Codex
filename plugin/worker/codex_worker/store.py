@@ -17,18 +17,24 @@ from .jobs import (
     MAX_FILES,
     MAX_TIMEOUT_SEC,
     TERMINAL_MESSAGES,
+    VALID_SANDBOXES,
+    VALID_SERVICE_TIERS,
 )
 
 if TYPE_CHECKING:
     from .jobs import Job
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS chat_settings (
     chat TEXT PRIMARY KEY,
     model TEXT,
     effort TEXT,
+    service_tier TEXT,
+    default_sandbox TEXT NOT NULL DEFAULT 'read-only',
+    default_ephemeral INTEGER NOT NULL DEFAULT 0,
+    review_ephemeral INTEGER NOT NULL DEFAULT 1,
     concurrency INTEGER NOT NULL,
     default_timeout_sec INTEGER NOT NULL,
     updated_at REAL NOT NULL
@@ -66,6 +72,13 @@ CREATE INDEX IF NOT EXISTS idx_job_index_chat_created ON job_index (chat, create
 CREATE INDEX IF NOT EXISTS idx_job_index_updated ON job_index (updated_at);
 """
 
+_CHAT_SETTINGS_MIGRATIONS = (
+    ("service_tier", "TEXT"),
+    ("default_sandbox", "TEXT NOT NULL DEFAULT 'read-only'"),
+    ("default_ephemeral", "INTEGER NOT NULL DEFAULT 0"),
+    ("review_ephemeral", "INTEGER NOT NULL DEFAULT 1"),
+)
+
 _JOB_INDEX_MIGRATIONS = (
     ("ephemeral", "INTEGER NOT NULL DEFAULT 0"),
     ("forked_from_thread_id", "TEXT"),
@@ -74,6 +87,10 @@ _JOB_INDEX_MIGRATIONS = (
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
+    existing_settings = {row["name"] for row in conn.execute("PRAGMA table_info(chat_settings)").fetchall()}
+    for column, definition in _CHAT_SETTINGS_MIGRATIONS:
+        if column not in existing_settings:
+            conn.execute(f"ALTER TABLE chat_settings ADD COLUMN {column} {definition}")
     existing = {row["name"] for row in conn.execute("PRAGMA table_info(job_index)").fetchall()}
     for column, definition in _JOB_INDEX_MIGRATIONS:
         if column not in existing:
@@ -266,7 +283,8 @@ class StateStore:
 
         try:
             settings_rows = self._conn.execute(
-                "SELECT chat, model, effort, concurrency, default_timeout_sec, updated_at FROM chat_settings"
+                "SELECT chat, model, effort, service_tier, default_sandbox, "
+                "default_ephemeral, review_ephemeral, concurrency, default_timeout_sec, updated_at FROM chat_settings"
             ).fetchall()
             job_rows = self._conn.execute(
                 "SELECT id, chat, title, status, model, effort, cwd, sandbox, timeout_sec, "
@@ -292,9 +310,19 @@ class StateStore:
                     continue
                 model = row["model"] if isinstance(row["model"], str) and row["model"].strip() else None
                 effort = row["effort"] if isinstance(row["effort"], str) and row["effort"].strip() else None
+                raw_tier = row["service_tier"].strip() if isinstance(row["service_tier"], str) else None
+                service_tier = raw_tier if raw_tier in VALID_SERVICE_TIERS else None
+                raw_sandbox = row["default_sandbox"]
+                default_sandbox = raw_sandbox if raw_sandbox in VALID_SANDBOXES else "read-only"
+                default_ephemeral = bool(row["default_ephemeral"])
+                review_ephemeral = bool(row["review_ephemeral"])
                 preferences[chat] = ChatSettings(
                     model=model,
                     effort=effort,
+                    service_tier=service_tier,
+                    default_sandbox=default_sandbox,
+                    default_ephemeral=default_ephemeral,
+                    review_ephemeral=review_ephemeral,
                     concurrency=concurrency,
                     default_timeout_sec=timeout_sec,
                 )
@@ -414,11 +442,18 @@ class StateStore:
             with self._conn:
                 self._conn.execute(
                     """
-                    INSERT INTO chat_settings (chat, model, effort, concurrency, default_timeout_sec, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    INSERT INTO chat_settings (
+                        chat, model, effort, service_tier, default_sandbox,
+                        default_ephemeral, review_ephemeral, concurrency, default_timeout_sec, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(chat) DO UPDATE SET
                         model = excluded.model,
                         effort = excluded.effort,
+                        service_tier = excluded.service_tier,
+                        default_sandbox = excluded.default_sandbox,
+                        default_ephemeral = excluded.default_ephemeral,
+                        review_ephemeral = excluded.review_ephemeral,
                         concurrency = excluded.concurrency,
                         default_timeout_sec = excluded.default_timeout_sec,
                         updated_at = excluded.updated_at
@@ -427,6 +462,10 @@ class StateStore:
                         chat,
                         settings.model,
                         settings.effort,
+                        settings.service_tier,
+                        settings.default_sandbox,
+                        1 if settings.default_ephemeral else 0,
+                        1 if settings.review_ephemeral else 0,
                         settings.concurrency,
                         settings.default_timeout_sec,
                         updated_at,

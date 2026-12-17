@@ -72,6 +72,26 @@ class SettingsInput(BaseModel):
         description="Default reasoning effort for new threads (for example from codex_models). Omit to keep current; pass null to follow Codex config.",
         json_schema_extra=_drop_default,
     )
+    service_tier: Literal["fast", "flex"] | None = Field(
+        default=None,
+        description="Default service tier for new threads ('fast' or 'flex'). Omit to keep current; pass null to follow Codex config.",
+        json_schema_extra=_drop_default,
+    )
+    default_sandbox: Literal["read-only", "workspace-write"] | SkipJsonSchema[None] = Field(
+        default=None,
+        description="Default sandbox mode for codex_run when sandbox is omitted ('read-only' or 'workspace-write'). Omit to keep current.",
+        json_schema_extra=_drop_default,
+    )
+    default_ephemeral: Annotated[bool, Field(strict=True)] | SkipJsonSchema[None] = Field(
+        default=None,
+        description="Default ephemeral flag for new codex_run threads when ephemeral is omitted. Omit to keep current.",
+        json_schema_extra=_drop_default,
+    )
+    review_ephemeral: Annotated[bool, Field(strict=True)] | SkipJsonSchema[None] = Field(
+        default=None,
+        description="Default ephemeral flag for new codex_review threads when thread_id and ephemeral are omitted. Omit to keep current.",
+        json_schema_extra=_drop_default,
+    )
     concurrency: Annotated[int, Field(ge=1, le=MAX_CONCURRENCY, strict=True)] | SkipJsonSchema[None] = Field(
         default=None,
         description="Max concurrent jobs in this chat (1-8). Omit to keep current.",
@@ -151,9 +171,13 @@ def _with_effective_settings(settings_dict: dict) -> dict:
     defaults = catalog.codex_defaults()
     effective_model = settings_dict["model"] if settings_dict["model"] is not None else defaults["model"]
     effective_effort = settings_dict["effort"] if settings_dict["effort"] is not None else defaults["effort"]
+    effective_service_tier = (
+        settings_dict["service_tier"] if settings_dict["service_tier"] is not None else defaults["service_tier"]
+    )
     return settings_dict | {
         "effective_model": effective_model,
         "effective_effort": effective_effort,
+        "effective_service_tier": effective_service_tier,
     }
 
 
@@ -273,9 +297,9 @@ async def codex_run(
         Field(description="Optional reasoning effort string supported by the model (for example from codex_models, including 'persistent'). Omit to follow defaults or thread config."),
     ] = None,
     sandbox: Annotated[
-        Literal["read-only", "workspace-write"],
-        Field(description="Execution sandbox mode: 'read-only' (default) or 'workspace-write' for authorized edits."),
-    ] = "read-only",
+        Literal["read-only", "workspace-write"] | None,
+        Field(description="Execution sandbox mode: 'read-only' or 'workspace-write' for authorized edits. Omit to use chat default_sandbox."),
+    ] = None,
     timeout_sec: Annotated[
         int | None,
         Field(ge=1, le=MAX_TIMEOUT_SEC, description="Optional hard execution timeout in seconds (1-86400). Overrides chat default_timeout_sec; distinct from wait_sec."),
@@ -289,9 +313,9 @@ async def codex_run(
         Field(description="Optional existing Codex thread UUID to branch into an independent thread. Mutually exclusive with thread_id."),
     ] = None,
     ephemeral: Annotated[
-        bool,
-        Field(description="When true (default false), create an ephemeral thread that is not persisted and cannot be resumed or forked later."),
-    ] = False,
+        bool | None,
+        Field(description="Whether the new thread is ephemeral (not persisted and cannot be resumed or forked later). Omit to use chat default_ephemeral on new/forked threads."),
+    ] = None,
     output_schema: Annotated[
         dict[str, Any] | None,
         Field(description="Optional JSON Schema object constraining the final assistant output for this turn."),
@@ -370,7 +394,7 @@ async def codex_review(
     ] = None,
     ephemeral: Annotated[
         bool | None,
-        Field(description="Whether the review thread is ephemeral (not persisted). Defaults to true when thread_id is omitted, or false when thread_id is provided; pass false to keep a new review thread for follow-up or forking."),
+        Field(description="Whether the review thread is ephemeral (not persisted). Defaults to chat review_ephemeral when thread_id is omitted, or false when thread_id is provided; pass false to keep a new review thread for follow-up or forking."),
     ] = None,
     timeout_sec: Annotated[
         int | None,
@@ -459,9 +483,9 @@ async def codex_settings(
         Field(description="Partial chat default overrides. Omit or pass null to read current settings and effective Codex defaults without modifying them."),
     ] = None,
 ) -> dict:
-    """Read or partially update this chat's defaults (model, effort, concurrency, default_timeout_sec).
-    Omitted fields keep current values; passing null for model or effort delegates to Codex's configured defaults.
-    Always returns effective_model and effective_effort showing the defaults resolved for new threads.
+    """Read or partially update this chat's defaults (model, effort, service_tier, default_sandbox, default_ephemeral, review_ephemeral, concurrency, default_timeout_sec).
+    Omitted fields keep current values; passing null for model, effort, or service_tier delegates to Codex's configured defaults.
+    Always returns effective_model, effective_effort, and effective_service_tier showing the defaults resolved for new threads.
     """
     chat = optional_chat_id(ctx)
     if chat is None:
@@ -474,6 +498,20 @@ async def codex_settings(
         updates["model"] = settings.model
     if "effort" in fields:
         updates["effort"] = settings.effort
+    if "service_tier" in fields:
+        updates["service_tier"] = settings.service_tier
+    if "default_sandbox" in fields:
+        if settings.default_sandbox is None:
+            raise ValueError("default_sandbox must be 'read-only' or 'workspace-write'")
+        updates["default_sandbox"] = settings.default_sandbox
+    if "default_ephemeral" in fields:
+        if settings.default_ephemeral is None:
+            raise ValueError("default_ephemeral must be a boolean")
+        updates["default_ephemeral"] = settings.default_ephemeral
+    if "review_ephemeral" in fields:
+        if settings.review_ephemeral is None:
+            raise ValueError("review_ephemeral must be a boolean")
+        updates["review_ephemeral"] = settings.review_ephemeral
     if "concurrency" in fields:
         if settings.concurrency is None:
             raise ValueError(f"concurrency must be an integer from 1 to {MAX_CONCURRENCY}")

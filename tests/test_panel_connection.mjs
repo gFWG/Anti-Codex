@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { setImmediate as flush } from "node:timers/promises";
 import test from "node:test";
 import { PanelConnection } from "../frontend/connection.mjs";
-import { selectTimelineEvents, summarizeFileChanges } from "../frontend/view-helpers.mjs";
+import { fitFileAndDir, fitMiddlePath, selectTimelineEvents, summarizeFileChanges, toRelativePath } from "../frontend/view-helpers.mjs";
 
 function setup(t, app, overrides = {}) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -330,8 +330,59 @@ test("summarizeFileChanges computes git-style totals and collapses beyond 5 file
   assert.equal(five.entries[2].bars.add + five.entries[2].bars.del, 5);
   assert.ok(five.entries[2].bars.add >= 1 && five.entries[2].bars.del >= 1);
 
-  const sixFiles = [...fiveFiles, { path: "src/f5.js", kind: "update", added: 1, removed: 0 }];
-  const six = summarizeFileChanges(sixFiles, 3);
+  const sixFiles = [...fiveFiles, { path: "/repo/src/f5.js", kind: "update", added: 1, removed: 0 }];
+  const six = summarizeFileChanges(sixFiles, 3, undefined, "/repo");
   assert.equal(six.defaultCollapsed, true);
   assert.equal(six.omittedFiles, 3);
+  assert.equal(six.entries[5].relativePath, "src/f5.js");
+});
+
+test("toRelativePath normalizes POSIX, Windows, relative, and nearby external paths", () => {
+  assert.equal(toRelativePath("/home/user/repo/src/app.py", "/home/user/repo"), "src/app.py");
+  assert.equal(toRelativePath("C:\\Work\\Proj\\a\\b.go", "c:/work/proj"), "a/b.go");
+  assert.equal(toRelativePath("./scripts/run.py", "/home/user/repo"), "scripts/run.py");
+  assert.equal(toRelativePath("/home/user/shared/cfg.yaml", "/home/user/repo"), "../shared/cfg.yaml");
+  assert.equal(toRelativePath("/etc/hosts", "/home/user/repo"), "/etc/hosts");
+  assert.equal(toRelativePath("D:\\other\\x.txt", "C:\\work\\repo"), "D:/other/x.txt");
+});
+
+test("fitMiddlePath preserves prefix and filename before middle-truncating directory and filename", () => {
+  const measure = s => s.length * 7;
+  assert.deepEqual(
+    fitMiddlePath("service/vmax/prompts/show.txt", 400, measure),
+    { dir: "service/vmax/prompts/", file: "show.txt" },
+  );
+  const midDir = fitMiddlePath("packages/frontend/src/components/settings/panel.tsx", 260, measure);
+  assert.equal(midDir.dir, "packages/.../settings/");
+  assert.equal(midDir.file, "panel.tsx");
+  const ellipsisDir = fitMiddlePath("packages/frontend/src/components/settings/panel.tsx", 120, measure);
+  assert.equal(ellipsisDir.dir, ".../");
+  assert.equal(ellipsisDir.file, "panel.tsx");
+  const narrow = fitMiddlePath("service/very-long-file-name-for-testing.en.txt", 140, measure);
+  assert.ok(narrow.file.includes("..."));
+  assert.ok(narrow.file.endsWith(".txt"));
+  assert.ok(measure(narrow.dir + narrow.file) <= 140);
+});
+
+test("fitFileAndDir keeps filename first and middle-truncates directory before filename", () => {
+  const measure = s => s.length * 7;
+  assert.deepEqual(
+    fitFileAndDir("frontend/panel.js", 300, measure),
+    { file: "panel.js", dir: "frontend" },
+  );
+  assert.deepEqual(
+    fitFileAndDir("README.md", 300, measure),
+    { file: "README.md", dir: "" },
+  );
+  const midDir = fitFileAndDir("plugin/skills/codex-delegate/SKILL.md", 240, measure);
+  assert.equal(midDir.file, "SKILL.md");
+  assert.equal(midDir.dir, "plugin/.../codex-delegate");
+  const shortDir = fitFileAndDir("plugin/skills/codex-delegate/SKILL.md", 170, measure);
+  assert.equal(shortDir.file, "SKILL.md");
+  assert.equal(shortDir.dir, "plugin/...");
+  const veryNarrow = fitFileAndDir("plugin/worker/codex_worker/very-long-module-name.py", 120, measure);
+  assert.equal(veryNarrow.dir, "");
+  assert.ok(veryNarrow.file.includes("..."));
+  assert.ok(veryNarrow.file.endsWith(".py"));
+  assert.ok(measure(veryNarrow.file) <= 120);
 });

@@ -605,6 +605,9 @@ async def run_job(job):
     job.note("正在准备运行环境")
     await runtime.prepare_runtime()
     options = dict(cwd=job.cwd, sandbox=sandbox, approval_mode=ApprovalMode.deny_all, model=job.model or None)
+    service_tier = getattr(job, "service_tier", None)
+    if service_tier:
+        options["service_tier"] = service_tier
     try:
         result = await _execute(job, options)
         status = _value(result.status)

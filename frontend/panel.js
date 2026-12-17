@@ -1,6 +1,6 @@
 import { App, applyDocumentTheme, applyHostStyleVariables, applyHostFonts } from "@modelcontextprotocol/ext-apps";
 import { PanelConnection } from "./connection.mjs";
-import { MAX_AUTO_EXPAND_CHARS, selectTimelineEvents, summarizeFileChanges } from "./view-helpers.mjs";
+import { MAX_AUTO_EXPAND_CHARS, fitFileAndDir, selectTimelineEvents, summarizeFileChanges } from "./view-helpers.mjs";
 
 const app = new App({ name: "Codex Worker", version: "1.0.0" }, {}, { autoResize: false });
 const $ = id => document.getElementById(id);
@@ -105,10 +105,12 @@ function createCard(job) {
     status: pick(".status"), duration: pick(".duration"), divider: pick(".duration-divider"),
     tab: "activity", data: null, error: "", pending: false, terminal: false, dirty: false, cancelling: false,
     history: {
+      jobId: job.id,
       list: pick(".history-turns"), status: pick(".history-notice"), more: pick(".history-more"), result: pick(".history-result"),
       turns: [], rendered: new Map(), messageIndex: 0, cursor: null, version: null, loaded: false, paged: false,
       request: null, nextPageFailed: false, reloadRequired: false, error: "", notice: "", dirty: true,
-      outputKey: null, changesKey: null, outputHost: null, changesBox: null, changesInitialized: false, changesUserToggled: false
+      outputKey: null, changesKey: null, outputHost: null, changesBox: null, changesInitialized: false, changesUserToggled: false,
+      expandedDiffPath: null, fileDiffs: new Map(), diffRequests: new Set(), lastJob: job
     }
   };
   pick(".job-id").textContent = job.id;
@@ -139,6 +141,9 @@ function createCard(job) {
     button.onclick = () => {
       showDetail(card, button.dataset.detail);
       renderDetail(card);
+      if (button.dataset.detail === "history" && card.history.changesBox) {
+        requestAnimationFrame(() => relayoutChangePaths(card.history.changesBox));
+      }
       void refreshHistory(card, { retry: true });
     };
   }
@@ -233,11 +238,176 @@ function timeline(section, job) {
 }
 
 const kindLabels = { add: "新增", del: "删除", mod: "修改" };
+const SVG_NS = "http://www.w3.org/2000/svg";
+const measureCanvas = document.createElement("canvas");
+const measureCtx = measureCanvas.getContext("2d");
+
+function svgNode(tag, attrs = {}) {
+  const el = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+  return el;
+}
+
+function createFileIcon(relPath, tone) {
+  const ext = String(relPath || "").split(".").pop().toLowerCase();
+  const svg = svgNode("svg", {
+    viewBox: "0 0 24 24",
+    class: "file-icon" + (tone === "del" ? " del" : ""),
+    "aria-hidden": "true",
+    fill: "none"
+  });
+  if (["js", "mjs", "cjs", "jsx"].includes(ext)) {
+    svg.style.color = "var(--warn)";
+    const text = svgNode("text", { x: 4, y: 17, "font-size": 12, "font-weight": 800, "font-family": "ui-sans-serif, system-ui, sans-serif", fill: "currentColor" });
+    text.textContent = "JS";
+    svg.append(text);
+    return svg;
+  }
+  if (["ts", "tsx"].includes(ext)) {
+    svg.style.color = "var(--accent)";
+    const text = svgNode("text", { x: 4, y: 17, "font-size": 12, "font-weight": 800, "font-family": "ui-sans-serif, system-ui, sans-serif", fill: "currentColor" });
+    text.textContent = "TS";
+    svg.append(text);
+    return svg;
+  }
+  if (["md", "mdx"].includes(ext)) {
+    svg.style.color = "var(--accent)";
+    const text = svgNode("text", { x: 1, y: 17, "font-size": 11, "font-weight": 800, "font-family": "ui-sans-serif, system-ui, sans-serif", fill: "currentColor" });
+    text.textContent = "M";
+    svg.append(
+      text,
+      svgNode("path", { d: "M17 7v9m0 0-3-3m3 3 3-3", stroke: "currentColor", "stroke-width": 2, "stroke-linecap": "round", "stroke-linejoin": "round" })
+    );
+    return svg;
+  }
+  if (ext === "go") {
+    svg.style.color = "var(--accent)";
+    const text = svgNode("text", { x: 2, y: 17, "font-size": 11, "font-weight": 800, "font-family": "ui-sans-serif, system-ui, sans-serif", fill: "currentColor" });
+    text.textContent = "GO";
+    svg.append(text);
+    return svg;
+  }
+  if (ext === "py") {
+    svg.style.color = "var(--ok)";
+    svg.append(
+      svgNode("path", { d: "M12 3c-3 0-3 1.5-3 3v2h6v1H7.5C5.5 9 4 10.5 4 13s1.5 4 3.5 4H9v-2c0-1.5 1-2.5 2.5-2.5h4c1 0 1.5-.8 1.5-1.8V6c0-1.8-1.5-3-5-3Z", fill: "currentColor" }),
+      svgNode("path", { d: "M12 21c3 0 3-1.5 3-3v-2H9v-1h7.5c2 0 3.5-1.5 3.5-4s-1.5-4-3.5-4H15v2c0 1.5-1 2.5-2.5 2.5h-4C7.5 11.5 7 12.3 7 13.3V18c0 1.8 1.5 3 5 3Z", fill: "currentColor", opacity: ".78" })
+    );
+    return svg;
+  }
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.8");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  if (["yaml", "yml", "json", "toml"].includes(ext)) {
+    svg.style.color = "var(--warn)";
+    svg.append(
+      svgNode("path", { d: "M8 3H6a2 2 0 0 0-2 2v4a2 2 0 0 1-2 2 2 2 0 0 1 2 2v4a2 2 0 0 0 2 2h2" }),
+      svgNode("path", { d: "M16 3h2a2 2 0 0 1 2 2v4a2 2 0 0 0 2 2 2 2 0 0 0-2 2v4a2 2 0 0 1-2 2h-2" })
+    );
+    return svg;
+  }
+  if (["png", "jpg", "jpeg", "webp", "gif", "svg"].includes(ext)) {
+    svg.style.color = "var(--ok)";
+    svg.append(
+      svgNode("rect", { x: 3, y: 3, width: 18, height: 18, rx: 2 }),
+      svgNode("circle", { cx: 9, cy: 9, r: 2 }),
+      svgNode("path", { d: "m21 15-5-5L5 21" })
+    );
+    return svg;
+  }
+  svg.style.color = "var(--muted)";
+  svg.append(
+    svgNode("path", { d: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" }),
+    svgNode("polyline", { points: "14 2 14 8 20 8" }),
+    svgNode("line", { x1: 8, y1: 13, x2: 16, y2: 13 }),
+    svgNode("line", { x1: 8, y1: 17, x2: 13, y2: 17 })
+  );
+  return svg;
+}
 
 function renderStatNumbers(container, added, removed) {
-  if (added > 0) container.append(node("span", "diff-add", "+" + tokenNumber.format(added)));
-  if (removed > 0) container.append(node("span", "diff-del", "-" + tokenNumber.format(removed)));
-  if (added === 0 && removed === 0) container.append(node("span", "diff-zero", "0"));
+  container.append(
+    node("span", "diff-add", "+" + tokenNumber.format(added)),
+    node("span", "diff-del", "-" + tokenNumber.format(removed))
+  );
+}
+
+function fontOf(el) {
+  const style = getComputedStyle(el);
+  return `${style.fontWeight || "400"} ${style.fontSize || "12px"} ${style.fontFamily || "sans-serif"}`;
+}
+
+function relayoutChangePaths(box) {
+  if (!box?.pathSlots?.length || !measureCtx) return;
+  for (const slot of box.pathSlots) {
+    const width = slot.pathEl.clientWidth;
+    if (width <= 0) continue;
+    const nameFont = fontOf(slot.nameEl);
+    const dirFont = fontOf(slot.dirEl);
+    const { file, dir } = fitFileAndDir(
+      slot.rel,
+      Math.max(24, width - 2),
+      text => {
+        measureCtx.font = nameFont;
+        return measureCtx.measureText(text).width;
+      },
+      text => {
+        measureCtx.font = dirFont;
+        return measureCtx.measureText(text).width;
+      }
+    );
+    slot.nameEl.textContent = file;
+    slot.dirEl.textContent = dir;
+    slot.dirEl.hidden = !dir;
+  }
+}
+
+function renderDiffCode(diffText) {
+  const pre = node("pre", "diff-code");
+  const lines = diffText.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    let cls = "";
+    if (line.startsWith("+") && !line.startsWith("+++")) cls = "diff-line-add";
+    else if (line.startsWith("-") && !line.startsWith("---")) cls = "diff-line-del";
+    else if (line.startsWith("@@")) cls = "diff-line-hunk";
+    const span = node("span", cls, i + 1 < lines.length ? line + "\n" : line);
+    pre.append(span);
+  }
+  return pre;
+}
+
+async function toggleFileDiff(history, path) {
+  if (history.expandedDiffPath === path) {
+    history.expandedDiffPath = null;
+    updateChangesBox(history, history.lastJob);
+    return;
+  }
+  if (history.fileDiffs.has(path)) {
+    if (!history.fileDiffs.get(path)) return;
+    history.expandedDiffPath = path;
+    updateChangesBox(history, history.lastJob);
+    return;
+  }
+  if (!connection.online || history.diffRequests.has(path)) return;
+  const epoch = connection.epoch;
+  history.diffRequests.add(path);
+  try {
+    const data = await call("codex_diff", { job_id: history.jobId, path, limit: 262144 });
+    if (epoch !== connection.epoch) return;
+    const text = typeof data?.diff === "string" ? data.diff : "";
+    history.fileDiffs.set(path, text);
+    if (text) {
+      history.expandedDiffPath = path;
+      updateChangesBox(history, history.lastJob);
+    }
+  } catch {
+    // Silent fallback on diff fetch failure per UI preference.
+    if (epoch === connection.epoch) history.fileDiffs.set(path, "");
+  } finally {
+    history.diffRequests.delete(path);
+  }
 }
 
 function createChangesBox(history) {
@@ -247,6 +417,9 @@ function createChangesBox(history) {
   summary.className = "changes-head";
   summary.onclick = () => {
     history.changesUserToggled = true;
+    requestAnimationFrame(() => {
+      if (details.open) relayoutChangePaths(history.changesBox);
+    });
   };
   const titleWrap = node("span", "changes-title-wrap");
   const title = node("span", "changes-title", "变更范围");
@@ -257,32 +430,32 @@ function createChangesBox(history) {
 
   const body = node("div", "changes-body");
   const list = node("ul", "changes-list");
-  const note = node("p", "changes-note");
-  note.hidden = true;
-  body.append(list, note);
+  body.append(list);
   details.append(summary, body);
-  return { details, count, totals, list, note };
+  const box = { details, count, totals, list, pathSlots: [], resizeObserver: null };
+  if (typeof ResizeObserver === "function") {
+    box.resizeObserver = new ResizeObserver(() => relayoutChangePaths(box));
+    box.resizeObserver.observe(list);
+  }
+  return box;
 }
 
 function updateChangesBox(history, job) {
-  const summary = summarizeFileChanges(job.files, job.files_omitted);
-  const showBox = summary.totalFiles > 0 || Boolean(job.has_diff);
+  history.lastJob = job;
+  const summary = summarizeFileChanges(job.files, job.files_omitted, undefined, job.cwd || "");
+  const showBox = summary.totalFiles > 0;
   if (!showBox) {
     if (history.changesBox?.details.isConnected) history.changesBox.details.remove();
     return;
   }
   history.changesBox ??= createChangesBox(history);
   const box = history.changesBox;
-  if (!history.changesInitialized && summary.totalFiles > 0) {
+  if (!history.changesInitialized) {
     if (!history.changesUserToggled) box.details.open = !summary.defaultCollapsed;
     history.changesInitialized = true;
-  } else if (!history.changesInitialized && !history.changesUserToggled) {
-    box.details.open = true;
   }
 
-  box.count.textContent = summary.totalFiles
-    ? `${summary.totalFiles}${summary.omittedFiles ? `+${summary.omittedFiles}` : ""} 个文件`
-    : "代码变更";
+  box.count.textContent = `${summary.totalFiles}${summary.omittedFiles ? `+${summary.omittedFiles}` : ""} 个文件`;
   box.totals.replaceChildren();
   if (summary.hasLineStats) {
     renderStatNumbers(box.totals, summary.totalAdded, summary.totalRemoved);
@@ -290,48 +463,60 @@ function updateChangesBox(history, job) {
   box.totals.hidden = !box.totals.childElementCount;
 
   const fragment = document.createDocumentFragment();
+  const slots = [];
   for (const entry of summary.entries) {
-    const row = node("li", "change-row");
+    const li = node("li", "change-item");
+    const cachedDiff = history.fileDiffs.get(entry.path);
+    const interactive = Boolean(job.has_diff) && cachedDiff !== "";
+    const row = document.createElement(interactive ? "button" : "div");
+    row.className = "change-row";
+    if (interactive) {
+      row.type = "button";
+      row.setAttribute("aria-expanded", String(history.expandedDiffPath === entry.path));
+      row.onclick = () => void toggleFileDiff(history, entry.path);
+    }
+    row.title = entry.relativePath || entry.path;
+
     const left = node("span", "change-file");
-    const badge = node("span", "change-badge " + entry.tone, entry.badge);
-    badge.title = kindLabels[entry.tone] || entry.kind || "修改";
-    const path = node("code", "change-path", entry.path);
-    path.title = entry.path;
-    left.append(badge, path);
+    const pathEl = node("span", "change-path" + (entry.tone === "del" ? " deleted" : ""));
+    const nameEl = node("span", "change-name");
+    const dirEl = node("span", "change-dir");
+    pathEl.append(nameEl, dirEl);
+    left.append(createFileIcon(entry.relativePath || entry.path, entry.tone), pathEl);
 
     const right = node("span", "change-stat");
     if (entry.added !== null && entry.removed !== null) {
       const nums = node("span", "diff-stats");
       renderStatNumbers(nums, entry.added, entry.removed);
       right.append(nums);
-      if (entry.bars.add > 0 || entry.bars.del > 0) {
-        const bar = node("span", "diff-bar");
-        bar.setAttribute("aria-hidden", "true");
-        for (let i = 0; i < entry.bars.add; i++) bar.append(node("span", "bar-seg add"));
-        for (let i = 0; i < entry.bars.del; i++) bar.append(node("span", "bar-seg del"));
-        right.append(bar);
-      }
     } else {
       right.append(node("span", "change-kind " + entry.tone, kindLabels[entry.tone] || entry.kind || "修改"));
     }
     row.append(left, right);
-    fragment.append(row);
-  }
-  box.list.replaceChildren(fragment);
-  box.list.hidden = !summary.entries.length;
+    li.append(row);
 
-  if (!summary.entries.length && job.has_diff) {
-    box.note.textContent = "检测到工作区代码变更（未记录逐文件统计）。";
-    box.note.hidden = false;
-  } else if (summary.omittedFiles > 0) {
-    box.note.textContent = `另有 ${summary.omittedFiles} 个变更文件未展示。`;
-    box.note.hidden = false;
-  } else {
-    box.note.textContent = "";
-    box.note.hidden = true;
+    if (interactive && history.expandedDiffPath === entry.path && cachedDiff) {
+      const diffBox = node("div", "change-diff");
+      const bar = node("div", "change-diff-bar");
+      const closeBtn = node("button", "change-diff-close", "收起");
+      closeBtn.type = "button";
+      closeBtn.onclick = () => {
+        history.expandedDiffPath = null;
+        updateChangesBox(history, history.lastJob);
+      };
+      bar.append(closeBtn);
+      diffBox.append(bar, renderDiffCode(cachedDiff));
+      li.append(diffBox);
+    }
+
+    fragment.append(li);
+    slots.push({ rel: entry.relativePath || entry.path, pathEl, dirEl, nameEl });
   }
+  box.pathSlots = slots;
+  box.list.replaceChildren(fragment);
 
   if (!box.details.isConnected) history.result.append(box.details);
+  requestAnimationFrame(() => relayoutChangePaths(box));
 }
 
 function updateHistoryOutput(history, card, job, outputText) {
@@ -540,7 +725,7 @@ function renderHistory(card, job) {
     history.outputKey = outputKey;
     updateHistoryOutput(history, card, job, fallbackOutput);
   }
-  const changesKey = JSON.stringify([job.files || [], job.files_omitted || 0, Boolean(job.has_diff)]);
+  const changesKey = JSON.stringify([job.cwd || "", job.files || [], job.files_omitted || 0, Boolean(job.has_diff)]);
   if (changesKey !== history.changesKey) {
     history.changesKey = changesKey;
     updateChangesBox(history, job);
@@ -625,6 +810,7 @@ function runInfo(section, job, showUsage, active = false) {
     ["任务类型", job.job_kind === "review" ? "原生代码审查" : null],
     ["会话模式", job.ephemeral ? "临时会话（不持久化）" : null],
     ["模型", job.model ?? "跟随 Codex 配置"], ["推理强度", job.effort ?? "自动"],
+    ["服务档位", job.service_tier],
     ["工作目录", job.cwd, true], ["沙箱", job.sandbox, true],
     ["附带图片", job.image_count ? `${job.image_count} 张` : null],
     ["执行命令数", job.command_count ? String(job.command_count) : null],
@@ -708,6 +894,7 @@ function renderTasks(data) {
   }
   for (const [id, card] of cards) {
     if (!seen.has(id)) {
+      card.history.changesBox?.resizeObserver?.disconnect();
       card.article.remove();
       cards.delete(id);
     }
@@ -836,6 +1023,10 @@ async function readSettings() {
     $("custom-model").value = "";
     setModelOptions(settings.value.model);
     updateEfforts(settings.value.effort);
+    $("service-tier").value = settings.value.service_tier ?? "";
+    $("default-sandbox").value = settings.value.default_sandbox ?? "read-only";
+    $("default-ephemeral").checked = Boolean(settings.value.default_ephemeral);
+    $("review-keep").checked = settings.value.review_ephemeral === false;
     $("limit").value = String(settings.value.concurrency);
     $("default-timeout").value = String(settings.value.default_timeout_sec ?? 86400);
     updateConcurrencyLabel();
@@ -888,10 +1079,12 @@ $("default-timeout").oninvalid = event => {
   updateTimeoutValidation();
   $("default-timeout").focus();
 };
-$("settings-form").oninput = () => {
+const markSettingsDirty = () => {
   settingsDirty = true;
   if (settingsOperation !== "refresh") notice("settings-notice");
 };
+$("settings-form").oninput = markSettingsDirty;
+$("settings-form").onchange = markSettingsDirty;
 async function saveSettings() {
   if (!connection.online || !settingsLoaded || settingsOperation) return;
   const epoch = connection.epoch;
@@ -903,6 +1096,10 @@ async function saveSettings() {
     const settings = {
       model: model || null,
       effort: $("effort").value || null,
+      service_tier: $("service-tier").value || null,
+      default_sandbox: $("default-sandbox").value || "read-only",
+      default_ephemeral: $("default-ephemeral").checked,
+      review_ephemeral: !$("review-keep").checked,
       concurrency: $("limit").valueAsNumber,
       default_timeout_sec: $("default-timeout").valueAsNumber
     };

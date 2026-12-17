@@ -39,13 +39,174 @@ function statBars(added, removed, width = 5) {
   return { add: addBars, del: slots - addBars };
 }
 
-export function summarizeFileChanges(files, filesOmitted = 0, collapseThreshold = CHANGES_COLLAPSE_THRESHOLD) {
+export function toRelativePath(rawPath, cwd = "") {
+  const norm = s => {
+    const cleaned = String(s ?? "").trim().replace(/\\/g, "/");
+    if (cleaned === "/" || /^[A-Za-z]:\/$/.test(cleaned)) return cleaned;
+    return cleaned.replace(/\/+$/, "");
+  };
+  const target = norm(rawPath);
+  if (!target) return "";
+  const isWinAbs = s => /^[A-Za-z]:\//.test(s);
+  const isPosixAbs = s => s.startsWith("/") && !s.startsWith("//");
+  if (!isWinAbs(target) && !isPosixAbs(target)) {
+    return target.startsWith("./") ? target.slice(2) : target;
+  }
+  const base = norm(cwd);
+  if (!base) return target;
+  const winTarget = isWinAbs(target);
+  const winBase = isWinAbs(base);
+  if (winTarget !== winBase) return target;
+  if (winTarget && target[0].toLowerCase() !== base[0].toLowerCase()) return target;
+  const tParts = (winTarget ? target.slice(3) : target.slice(1)).split("/").filter(Boolean);
+  const bParts = (winBase ? base.slice(3) : base.slice(1)).split("/").filter(Boolean);
+  let common = 0;
+  while (common < tParts.length && common < bParts.length) {
+    const eq = winTarget ? tParts[common].toLowerCase() === bParts[common].toLowerCase() : tParts[common] === bParts[common];
+    if (!eq) break;
+    common++;
+  }
+  if (!winTarget && common === 0) return target;
+  const up = bParts.length - common;
+  if (up > 3) return target;
+  const rest = tParts.slice(common);
+  return [...Array(up).fill(".."), ...rest].join("/") || ".";
+}
+
+function middleTruncateFile(name, maxWidth, measureWidth) {
+  if (!name || measureWidth(name) <= maxWidth) return name;
+  if (measureWidth("...") >= maxWidth) return "...";
+  const dot = name.lastIndexOf(".");
+  const ext = dot > 0 && name.length - dot <= 10 ? name.slice(dot) : "";
+  const stem = ext ? name.slice(0, dot) : name;
+  let keepTail = Math.max(3, Math.min(8, Math.floor(stem.length * 0.3))) + ext.length;
+  if (keepTail >= name.length - 2) keepTail = Math.min(name.length - 2, ext.length + 3);
+  const tail = name.slice(-keepTail);
+  let headLen = Math.max(2, name.length - keepTail - 1);
+  while (headLen > 1 && measureWidth(name.slice(0, headLen) + "..." + tail) > maxWidth) {
+    headLen--;
+  }
+  const candidate = name.slice(0, headLen) + "..." + tail;
+  if (measureWidth(candidate) <= maxWidth) return candidate;
+  let lo = 1;
+  let hi = name.length - 1;
+  let best = "...";
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const left = Math.ceil(mid / 2);
+    const right = Math.floor(mid / 2);
+    const sliced = name.slice(0, left) + "..." + (right ? name.slice(-right) : "");
+    if (measureWidth(sliced) <= maxWidth) {
+      best = sliced;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+
+export function fitMiddlePath(relPath, maxWidth, measureWidth) {
+  const value = String(relPath ?? "");
+  if (!value) return { dir: "", file: "" };
+  const idx = value.lastIndexOf("/");
+  if (idx === -1) {
+    return { dir: "", file: middleTruncateFile(value, maxWidth, measureWidth) };
+  }
+  const fullDir = value.slice(0, idx + 1);
+  const file = value.slice(idx + 1);
+  if (measureWidth(fullDir + file) <= maxWidth) {
+    return { dir: fullDir, file };
+  }
+  const segments = fullDir.slice(0, -1).split("/").filter(Boolean);
+  const candidates = [];
+  if (segments.length >= 3) candidates.push(`${segments[0]}/.../${segments[segments.length - 1]}/`);
+  if (segments.length >= 2) {
+    candidates.push(`${segments[0]}/.../`);
+    candidates.push(`.../${segments[segments.length - 1]}/`);
+  }
+  candidates.push(".../");
+  for (const dirCandidate of candidates) {
+    if (measureWidth(dirCandidate + file) <= maxWidth) {
+      return { dir: dirCandidate, file };
+    }
+  }
+  const prefix = ".../";
+  const prefixWidth = measureWidth(prefix);
+  if (prefixWidth + measureWidth("...") + 8 < maxWidth) {
+    return { dir: prefix, file: middleTruncateFile(file, maxWidth - prefixWidth, measureWidth) };
+  }
+  return { dir: "", file: middleTruncateFile(file, maxWidth, measureWidth) };
+}
+
+function middleTruncateText(text, maxWidth, measureWidth) {
+  if (!text || measureWidth(text) <= maxWidth) return text;
+  if (measureWidth("...") > maxWidth) return "";
+  let lo = 1;
+  let hi = text.length - 1;
+  let best = "...";
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const left = Math.ceil(mid / 2);
+    const right = Math.floor(mid / 2);
+    const sliced = text.slice(0, left) + "..." + (right ? text.slice(-right) : "");
+    if (measureWidth(sliced) <= maxWidth) {
+      best = sliced;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+
+export function fitFileAndDir(relPath, maxWidth, measureFile, measureDir = measureFile, gap = 7) {
+  const value = String(relPath ?? "");
+  if (!value) return { file: "", dir: "" };
+  const idx = value.lastIndexOf("/");
+  if (idx === -1) {
+    return { file: middleTruncateFile(value, maxWidth, measureFile), dir: "" };
+  }
+  const dir = value.slice(0, idx);
+  const file = value.slice(idx + 1);
+  if (!dir) {
+    return { file: middleTruncateFile(file, maxWidth, measureFile), dir: "" };
+  }
+  const fileWidth = measureFile(file);
+  const availDir = maxWidth - fileWidth - gap;
+  if (availDir <= 0) {
+    return { file: middleTruncateFile(file, maxWidth, measureFile), dir: "" };
+  }
+  if (measureDir(dir) <= availDir) {
+    return { file, dir };
+  }
+  const segments = dir.split("/").filter(Boolean);
+  const candidates = [];
+  if (segments.length >= 3) candidates.push(`${segments[0]}/.../${segments[segments.length - 1]}`);
+  if (segments.length >= 2) {
+    candidates.push(`${segments[0]}/...`);
+    candidates.push(`.../${segments[segments.length - 1]}`);
+  }
+  for (const dirCandidate of candidates) {
+    if (measureDir(dirCandidate) <= availDir) {
+      return { file, dir: dirCandidate };
+    }
+  }
+  const truncatedDir = middleTruncateText(dir, availDir, measureDir);
+  if (truncatedDir) {
+    return { file, dir: truncatedDir };
+  }
+  return { file: middleTruncateFile(file, maxWidth, measureFile), dir: "" };
+}
+
+export function summarizeFileChanges(files, filesOmitted = 0, collapseThreshold = CHANGES_COLLAPSE_THRESHOLD, cwd = "") {
   const list = Array.isArray(files) ? files : [];
   let totalAdded = 0;
   let totalRemoved = 0;
   let hasLineStats = false;
 
   const entries = list.map(file => {
+    const rawPath = String(file?.path ?? "");
     const { badge, tone } = classifyKind(file?.kind);
     const hasStats = Number.isSafeInteger(file?.added) && file.added >= 0
       && Number.isSafeInteger(file?.removed) && file.removed >= 0;
@@ -57,7 +218,8 @@ export function summarizeFileChanges(files, filesOmitted = 0, collapseThreshold 
       totalRemoved += removed;
     }
     return {
-      path: String(file?.path ?? ""),
+      path: rawPath,
+      relativePath: toRelativePath(rawPath, cwd),
       kind: String(file?.kind ?? ""),
       badge,
       tone,

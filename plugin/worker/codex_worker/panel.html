@@ -116,26 +116,29 @@
     .changes-count { padding: 1px 6px; border-radius: 10px; background: var(--surface); border: 1px solid var(--line); color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
     .changes-totals { flex: none; }
     .changes-body { background: var(--surface); }
-    .changes-list { list-style: none; margin: 0; padding: 0; }
-    .change-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; gap: 8px; padding: 5px 10px; }
-    .change-row + .change-row { border-top: 1px solid color-mix(in srgb, var(--line) 65%, transparent); }
-    .change-file { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
-    .change-badge { flex: none; display: inline-grid; place-items: center; width: 16px; height: 16px; border-radius: 4px; font: 700 11px/1 ui-monospace, Consolas, monospace; }
-    .change-badge.add { color: var(--ok); background: color-mix(in srgb, var(--ok) 15%, transparent); }
-    .change-badge.del { color: var(--danger); background: color-mix(in srgb, var(--danger) 15%, transparent); }
-    .change-badge.mod { color: var(--accent); background: color-mix(in srgb, var(--accent) 13%, transparent); }
-    .change-path { min-width: 0; font: 12px/1.45 ui-monospace, Consolas, monospace; overflow-wrap: anywhere; }
-    .change-stat { flex: none; display: inline-flex; align-items: center; gap: 6px; }
-    .diff-bar { display: inline-flex; gap: 2px; align-items: center; }
-    .bar-seg { width: 5px; height: 5px; border-radius: 1px; }
-    .bar-seg.add { background: var(--ok); }
-    .bar-seg.del { background: var(--danger); }
-    .change-kind { font-size: 11px; font-weight: 600; }
+    .changes-list { list-style: none; margin: 0; padding: 4px; display: grid; gap: 1px; }
+    .change-row { width: 100%; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 4px 8px; border: 0; border-radius: 6px; background: transparent; text-align: left; }
+    button.change-row:hover { background: var(--fill); }
+    .change-file { display: flex; align-items: center; gap: 7px; min-width: 0; }
+    .file-icon { width: 16px; height: 16px; flex: 0 0 16px; }
+    .file-icon.del { opacity: .55; }
+    .change-path { min-width: 0; flex: 1; display: flex; align-items: baseline; gap: 7px; white-space: nowrap; overflow: hidden; font-size: 12.5px; line-height: 1.45; }
+    .change-path.deleted { text-decoration: line-through; opacity: .72; }
+    .change-name { color: var(--ink); font-weight: 500; flex: none; }
+    .change-dir { color: var(--muted); font-size: 12px; min-width: 0; overflow: hidden; }
+    .change-stat { flex: none; display: inline-flex; align-items: center; gap: 6px; font: 500 12px/1.4 ui-monospace, Consolas, monospace; font-variant-numeric: tabular-nums; }
+    .change-kind { font-family: inherit; font-size: 11px; font-weight: 600; }
     .change-kind.add { color: var(--ok); }
     .change-kind.del { color: var(--danger); }
     .change-kind.mod { color: var(--muted); }
-    .changes-note { padding: 6px 10px; color: var(--muted); font-size: 12px; border-top: 1px solid color-mix(in srgb, var(--line) 65%, transparent); }
-    .changes-list[hidden] + .changes-note { border-top: 0; }
+    .change-diff { margin: 2px 6px 4px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); padding: 6px 8px 8px; }
+    .change-diff-bar { display: flex; justify-content: flex-end; margin-bottom: 4px; }
+    .change-diff-close { border: 0; padding: 0; background: transparent; color: var(--accent); font-size: 12px; }
+    .change-diff-close:hover { text-decoration: underline; }
+    .diff-code { margin: 0; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); font: 12px/1.5 ui-monospace, Consolas, monospace; max-height: 220px; overflow: auto; white-space: pre; }
+    .diff-line-add { color: var(--ok); }
+    .diff-line-del { color: var(--danger); }
+    .diff-line-hunk { color: var(--muted); }
     .run-info { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 12px; }
     .run-info dt { color: var(--muted); }
     .usage { display: grid; gap: 2px; }
@@ -163,7 +166,7 @@
     .settings-form fieldset { display: grid; gap: 12px; min-width: 0; margin: 0; padding: 0; border: 0; }
     .settings-form label, .model-field { display: grid; gap: 5px; min-width: 0; }
     .settings-form label { font-weight: 600; }
-    .settings-form :is(input:not([type="range"]), select) { width: 100%; min-height: 36px; border: 1px solid var(--line); border-radius: 7px; padding: 6px 8px; background: var(--bg); font-weight: 400; }
+    .settings-form :is(input:not([type="range"]):not([type="checkbox"]), select) { width: 100%; min-height: 36px; border: 1px solid var(--line); border-radius: 7px; padding: 6px 8px; background: var(--bg); font-weight: 400; }
     .model-row { display: grid; grid-template-columns: minmax(0, 1fr) 36px; gap: 7px; }
     .model-refresh { display: grid; place-items: center; border: 1px solid var(--line); border-radius: 7px; padding: 0; background: var(--bg); color: var(--accent); }
     .model-refresh:hover:not(:disabled) { background: var(--accent-bg); }
@@ -171,7 +174,10 @@
       .model-refresh[aria-busy="true"] svg { animation: spin .65s linear infinite; }
       @keyframes spin { to { transform: rotate(1turn); } }
     }
-    .settings-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, .85fr); gap: 10px; }
+    .settings-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    .settings-toggles { display: grid; gap: 8px; padding-top: 10px; border-top: 1px solid var(--line); }
+    .settings-form label.toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; cursor: pointer; }
+    .settings-form label.toggle-row input[type="checkbox"] { width: 16px; height: 16px; flex: none; margin: 0; accent-color: var(--action); }
     .timeout-field { display: grid; align-content: start; gap: 5px; min-width: 0; }
     .timeout-row { display: grid; grid-template-columns: minmax(0, 1fr) max-content; align-items: center; gap: 6px; color: var(--muted); }
     .timeout-row input { color: var(--ink); font-variant-numeric: tabular-nums; }
@@ -185,8 +191,8 @@
     .save { border: 0; border-radius: 7px; padding: 7px 11px; background: var(--action); color: var(--action-ink); font-weight: 650; }
     .save:hover:not(:disabled) { filter: brightness(.92); }
     @media (pointer: coarse) {
-      :is(button, input, select) { min-height: 44px; }
-      :is(input, select) { font-size: 16px; }
+      :is(button, input:not([type="checkbox"]), select) { min-height: 44px; }
+      :is(input:not([type="checkbox"]), select) { font-size: 16px; }
       .model-row { grid-template-columns: minmax(0, 1fr) 44px; }
     }
   </style>
@@ -230,6 +236,21 @@
             <label for="effort">默认推理强度
               <select id="effort"><option value="">自动</option></select>
             </label>
+            <label for="service-tier">服务档位
+              <select id="service-tier">
+                <option value="">跟随配置</option>
+                <option value="fast">快速 (fast)</option>
+                <option value="flex">省费 (flex)</option>
+              </select>
+            </label>
+          </div>
+          <div class="settings-fields">
+            <label for="default-sandbox">默认沙箱
+              <select id="default-sandbox">
+                <option value="read-only">只读</option>
+                <option value="workspace-write">工作区可写</option>
+              </select>
+            </label>
             <div class="timeout-field">
               <label for="default-timeout">运行时长上限</label>
               <div class="timeout-row">
@@ -246,6 +267,16 @@
             </div>
             <input id="limit" type="range" min="1" max="8" step="1" value="2" aria-valuetext="2 个任务">
             <div class="limit-labels" aria-hidden="true"><span>1</span><span>8</span></div>
+          </div>
+          <div class="settings-toggles">
+            <label class="toggle-row" for="default-ephemeral">
+              <span>普通任务临时会话</span>
+              <input id="default-ephemeral" type="checkbox">
+            </label>
+            <label class="toggle-row" for="review-keep">
+              <span>代码审查保留会话</span>
+              <input id="review-keep" type="checkbox">
+            </label>
           </div>
           <div class="settings-footer">
             <button id="save-settings" class="save" type="button">保存设置</button>

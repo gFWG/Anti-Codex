@@ -42,6 +42,8 @@ MAX_IMAGE_BYTES = 20 * 1024 * 1024
 SUPPORTED_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
 MAX_OUTPUT_SCHEMA_BYTES = 64 * 1024
 VALID_JOB_KINDS = ("turn", "review")
+VALID_SERVICE_TIERS = ("fast", "flex")
+VALID_SANDBOXES = ("read-only", "workspace-write")
 VALID_STATUSES = (
     "queued",
     "starting",
@@ -311,6 +313,7 @@ class Job:
     thread_id: str | None
     path_key: str = field(repr=False)
     job_kind: str = "turn"
+    service_tier: str | None = None
     ephemeral: bool = False
     fork_thread_id: str | None = field(default=None, repr=False)
     forked_from_thread_id: str | None = None
@@ -573,6 +576,8 @@ class Job:
             for name in fields
         }
         result["job_kind"] = self.job_kind
+        if self.service_tier:
+            result["service_tier"] = self.service_tier
         result["ephemeral"] = self.ephemeral
         result["resumable"] = bool(self.thread_id) and not self.ephemeral
         if self.forked_from_thread_id:
@@ -608,6 +613,10 @@ class Job:
 class ChatSettings:
     model: str | None = None
     effort: str | None = None
+    service_tier: str | None = None
+    default_sandbox: str = "read-only"
+    default_ephemeral: bool = False
+    review_ephemeral: bool = True
     concurrency: int = 2
     default_timeout_sec: int = MAX_TIMEOUT_SEC
 
@@ -715,6 +724,7 @@ class Manager:
         timeout_sec: float | None,
         thread_id: str | None,
         fork_thread_id: str | None = None,
+        service_tier: str | None = None,
         ephemeral: bool = False,
         job_kind: str = "turn",
         output_schema: dict | None = None,
@@ -737,6 +747,9 @@ class Manager:
         cwd = str(cwd_path)
         model = _text(model, "model", 200)
         effort = _text(effort, "effort", 100)
+        service_tier = _text(service_tier, "service_tier", 50)
+        if service_tier is not None and service_tier not in VALID_SERVICE_TIERS:
+            raise ValueError("service_tier must be 'fast', 'flex', or null")
         thread_id = _thread_id(thread_id)
         fork_thread_id = _thread_id(fork_thread_id, "fork_thread_id")
         if thread_id and fork_thread_id:
@@ -751,7 +764,9 @@ class Manager:
             model = model if model is not None else defaults.model
             if effort is None and model == defaults.model:
                 effort = defaults.effort
-        if sandbox not in ("read-only", "workspace-write"):
+            if service_tier is None:
+                service_tier = defaults.service_tier
+        if sandbox not in VALID_SANDBOXES:
             raise ValueError("invalid sandbox")
         if timeout_sec is None:
             timeout_sec = defaults.default_timeout_sec
@@ -769,6 +784,7 @@ class Manager:
             uuid.uuid4().hex[:12], chat, prompt, cwd, title, model, effort, sandbox,
             timeout_sec, thread_id, _workspace(cwd_path),
             job_kind=job_kind,
+            service_tier=service_tier,
             ephemeral=ephemeral,
             fork_thread_id=fork_thread_id,
             forked_from_thread_id=fork_thread_id,
@@ -795,17 +811,24 @@ class Manager:
         title=None,
         model=None,
         effort=None,
-        sandbox="read-only",
+        service_tier=None,
+        sandbox=None,
         timeout_sec=None,
         thread_id=None,
         fork_thread_id=None,
-        ephemeral=False,
+        ephemeral=None,
         output_schema=None,
         images=None,
     ):
         _text(prompt, "prompt", 100_000, True)
-        if type(ephemeral) is not bool:
+        defaults = self.preferences.get(self._chat(chat), DEFAULT_SETTINGS)
+        resolved_sandbox = defaults.default_sandbox if sandbox is None else sandbox
+        if ephemeral is None:
+            resolved_ephemeral = False if thread_id is not None else defaults.default_ephemeral
+        elif type(ephemeral) is not bool:
             raise ValueError("ephemeral must be a boolean")
+        else:
+            resolved_ephemeral = ephemeral
         resolved_title = _text(title, "title", 200) if title is not None else prompt.strip().splitlines()[0][:100]
         validated_schema = _validate_output_schema(output_schema)
         return self._enqueue(
@@ -815,11 +838,12 @@ class Manager:
             title=resolved_title,
             model=model,
             effort=effort,
-            sandbox=sandbox,
+            service_tier=service_tier,
+            sandbox=resolved_sandbox,
             timeout_sec=timeout_sec,
             thread_id=thread_id,
             fork_thread_id=fork_thread_id,
-            ephemeral=ephemeral,
+            ephemeral=resolved_ephemeral,
             job_kind="turn",
             output_schema=validated_schema,
             images=images,
@@ -834,11 +858,12 @@ class Manager:
         title=None,
         model=None,
         effort=None,
-        sandbox="read-only",
+        service_tier=None,
+        sandbox=None,
         timeout_sec=None,
         thread_id=None,
         fork_thread_id=None,
-        ephemeral=False,
+        ephemeral=None,
         output_schema=None,
         images=None,
         wait_sec=0,
@@ -851,6 +876,7 @@ class Manager:
             title=title,
             model=model,
             effort=effort,
+            service_tier=service_tier,
             sandbox=sandbox,
             timeout_sec=timeout_sec,
             thread_id=thread_id,
@@ -883,10 +909,12 @@ class Manager:
         title=None,
         model=None,
         effort=None,
+        service_tier=None,
         thread_id=None,
         ephemeral=None,
         timeout_sec=None,
     ):
+        defaults = self.preferences.get(self._chat(chat), DEFAULT_SETTINGS)
         review_target, default_title = _validate_review_target(
             target_type,
             branch=branch,
@@ -895,7 +923,7 @@ class Manager:
             instructions=instructions,
         )
         if ephemeral is None:
-            resolved_ephemeral = thread_id is None
+            resolved_ephemeral = False if thread_id is not None else defaults.review_ephemeral
         elif type(ephemeral) is not bool:
             raise ValueError("ephemeral must be a boolean")
         else:
@@ -910,6 +938,7 @@ class Manager:
             title=resolved_title,
             model=model,
             effort=effort,
+            service_tier=service_tier,
             sandbox="read-only",
             timeout_sec=timeout_sec,
             thread_id=thread_id,
@@ -931,6 +960,7 @@ class Manager:
         title=None,
         model=None,
         effort=None,
+        service_tier=None,
         thread_id=None,
         ephemeral=None,
         timeout_sec=None,
@@ -948,6 +978,7 @@ class Manager:
             title=title,
             model=model,
             effort=effort,
+            service_tier=service_tier,
             thread_id=thread_id,
             ephemeral=ephemeral,
             timeout_sec=timeout_sec,
@@ -964,6 +995,14 @@ class Manager:
         )
 
     def _save_settings(self, chat, settings):
+        if settings.service_tier is not None and settings.service_tier not in VALID_SERVICE_TIERS:
+            raise ValueError("service_tier must be 'fast', 'flex', or null")
+        if settings.default_sandbox not in VALID_SANDBOXES:
+            raise ValueError("default_sandbox must be 'read-only' or 'workspace-write'")
+        if type(settings.default_ephemeral) is not bool:
+            raise ValueError("default_ephemeral must be a boolean")
+        if type(settings.review_ephemeral) is not bool:
+            raise ValueError("review_ephemeral must be a boolean")
         concurrency = settings.concurrency
         if type(concurrency) is not int or not 1 <= concurrency <= MAX_CONCURRENCY:
             raise ValueError(f"concurrency must be an integer from 1 to {MAX_CONCURRENCY}")
@@ -982,12 +1021,28 @@ class Manager:
         chat = self._chat(chat)
         return asdict(self.preferences.get(chat, DEFAULT_SETTINGS))
 
-    def configure(self, chat, *, model=_UNSET, effort=_UNSET, concurrency=_UNSET, default_timeout_sec=_UNSET):
+    def configure(
+        self,
+        chat,
+        *,
+        model=_UNSET,
+        effort=_UNSET,
+        service_tier=_UNSET,
+        default_sandbox=_UNSET,
+        default_ephemeral=_UNSET,
+        review_ephemeral=_UNSET,
+        concurrency=_UNSET,
+        default_timeout_sec=_UNSET,
+    ):
         chat = self._chat(chat)
         previous = self.preferences.get(chat, DEFAULT_SETTINGS)
         settings = ChatSettings(
             model=previous.model if model is _UNSET else _text(model, "model", 200),
             effort=previous.effort if effort is _UNSET else _text(effort, "effort", 100),
+            service_tier=previous.service_tier if service_tier is _UNSET else _text(service_tier, "service_tier", 50),
+            default_sandbox=previous.default_sandbox if default_sandbox is _UNSET else default_sandbox,
+            default_ephemeral=previous.default_ephemeral if default_ephemeral is _UNSET else default_ephemeral,
+            review_ephemeral=previous.review_ephemeral if review_ephemeral is _UNSET else review_ephemeral,
             concurrency=previous.concurrency if concurrency is _UNSET else concurrency,
             default_timeout_sec=previous.default_timeout_sec if default_timeout_sec is _UNSET else default_timeout_sec,
         )

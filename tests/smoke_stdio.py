@@ -83,10 +83,17 @@ async def smoke(root, data, work, discovery_only=False):
 
         assert (await call("codex_monitor"))["concurrency"] == 2
         initial = await call("codex_settings")
-        assert {k: initial[k] for k in ("model", "effort", "concurrency", "default_timeout_sec")} == {
-            "model": None, "effort": None, "concurrency": 2, "default_timeout_sec": 86400,
+        assert {
+            k: initial[k]
+            for k in (
+                "model", "effort", "service_tier", "default_sandbox",
+                "default_ephemeral", "review_ephemeral", "concurrency", "default_timeout_sec",
+            )
+        } == {
+            "model": None, "effort": None, "service_tier": None, "default_sandbox": "read-only",
+            "default_ephemeral": False, "review_ephemeral": True, "concurrency": 2, "default_timeout_sec": 86400,
         }
-        assert "effective_model" in initial and "effective_effort" in initial
+        assert all(k in initial for k in ("effective_model", "effective_effort", "effective_service_tier"))
         assert (await call("codex_models", {"refresh": False})) == {"models": [], "cached": False}
         if discovery_only:
             print("PASS MCP handshake / eleven tools / monitor resource / chat settings", flush=True)
@@ -99,8 +106,22 @@ async def smoke(root, data, work, discovery_only=False):
         supported = {item["reasoningEffort"] for item in chosen["supportedReasoningEfforts"]}
         effort = chosen["defaultReasoningEffort"]
         assert chosen["displayName"] and (not supported or effort in supported), chosen
-        defaults = {"model": model, "effort": effort if supported else None, "concurrency": 1, "default_timeout_sec": 600}
-        expected_defaults = {**defaults, "effective_model": model, "effective_effort": defaults["effort"]}
+        defaults = {
+            "model": model,
+            "effort": effort if supported else None,
+            "service_tier": None,
+            "default_sandbox": "read-only",
+            "default_ephemeral": False,
+            "review_ephemeral": True,
+            "concurrency": 1,
+            "default_timeout_sec": 600,
+        }
+        expected_defaults = {
+            **defaults,
+            "effective_model": model,
+            "effective_effort": defaults["effort"],
+            "effective_service_tier": initial["effective_service_tier"],
+        }
         assert await call("codex_settings", {"settings": defaults}) == expected_defaults
         assert await call("codex_settings", {"settings": {"concurrency": 8}}) == {
             **expected_defaults, "concurrency": 8,

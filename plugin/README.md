@@ -23,18 +23,18 @@ agy plugin list
 
 ### 聊天设置
 
-在侧栏的「设置」中选择默认模型、默认推理强度、运行时长上限和并发数，再点「保存设置」。模型右侧的刷新按钮会从本机 Codex 读取当前运行时返回的目录。选中目录内的模型后，推理强度仅列出该模型支持的档位，名称与档位文本沿用 Codex 返回值。选「自定义模型…」可以直接填写模型 ID。未收录的模型使用「自动」推理强度。
+在侧栏的「设置」中选择默认模型、默认推理强度、服务档位、默认沙箱、运行时长上限、并发数与会话留档策略（普通任务临时会话 / 代码审查保留会话），再点「保存设置」。模型右侧的刷新按钮会从本机 Codex 读取当前运行时返回的目录。选中目录内的模型后，推理强度仅列出该模型支持的档位，名称与档位文本沿用 Codex 返回值。选「自定义模型…」可以直接填写模型 ID。未收录的模型使用「自动」推理强度。
 
-模型和推理强度的默认值用于新会话任务。调用方可以显式指定参数。恢复已有 Thread 时，省略模型和推理强度会沿用原生会话设置。并发可设为 1–8，调低时正在运行的任务可以继续。聊天设置保存在插件数据目录中，Worker 重启后仍保留。
+模型、推理强度与服务档位的默认值用于新会话任务，调用方可以显式指定参数；恢复已有 Thread 时，省略模型和推理强度会沿用原生会话设置。默认沙箱用于 `codex_run` 省略 `sandbox` 时的默认值（`codex_review` 始终为 `read-only`）。`default_ephemeral` 控制新普通任务是否默认不落盘（续接已有 `thread_id` 时仍为非临时），`review_ephemeral` 控制未指定 `thread_id` 时 `codex_review` 是否默认不留档。并发可设为 1–8，调低时正在运行的任务可以继续。聊天设置保存在插件数据目录中，Worker 重启后仍保留。
 
-「活动」最多展示前 4 条与最近 6 条记录，中间省略的条目会以省略行提示。「历史」显示所选任务对应的 Codex 会话中截至该任务的可读轮次，可向前翻页，长消息默认折叠（临时会话仅展示本次内存记录）；下方以可折叠的「变更范围」卡片展示文件增删改标记与逐文件 `+added/-removed` 统计，超过 5 个文件时默认折叠。「运行信息」在任务运行中实时展示当前已上报的 Token 用量，完成后保留本次调用的输入、输出和合计 Token，并按需展示任务类型、临时会话标记、分叉来源 Thread、附带图片数、执行命令数及自动回填的实际模型与推理强度。
+「活动」最多展示前 4 条与最近 6 条记录，中间省略的条目会以省略行提示。「历史」显示所选任务对应的 Codex 会话中截至该任务的可读轮次，可向前翻页，长消息默认折叠（临时会话仅展示本次内存记录）；下方以可折叠的「变更范围」卡片展示相对路径、文件类型图标与逐文件 `+added/-removed` 统计，超过 5 个文件时默认折叠，点击存在 Diff 的文件行可按需展开单文件 Diff 预览。「运行信息」在任务运行中实时展示当前已上报的 Token 用量，完成后保留本次调用的输入、输出和合计 Token，并按需展示任务类型、临时会话标记、分叉来源 Thread、服务档位、附带图片数、执行命令数及自动回填的实际模型与推理强度。
 
 ## 工具和任务行为
 
 | 工具 | 用法 |
 | --- | --- |
-| `codex_run` | 传入指令及已存在的绝对工作目录，默认立即返回 Job ID。可指定标题、模型、任意模型支持的推理强度（如 `persistent`）、权限、硬超时 `timeout_sec`、`output_schema`（JSON Schema 约束最终输出）和 `images`（最多 8 张本机图片绝对路径）；传入 `wait_sec`（0–120 秒）可同步等待短任务完成，超时未完则返回运行中详情且不会取消后台任务。传入原生 `thread_id` 可继续上一次会话，传入 `fork_thread_id` 可从已有会话分叉出独立线程并行探索（两者互斥）；设置 `ephemeral: true` 可创建不落盘的临时会话（`resumable: false`，不可续接/分叉）。 |
-| `codex_review` | 专职只读原生代码审查（`review/start`），支持 `uncommitted_changes`（无需额外目标参数）、`base_branch`（必填 `branch`）、`commit`（必填 `sha`，可选 `commit_title`）和 `custom`（必填 `instructions`）四种审查目标，同样支持 `wait_sec`、`thread_id` 与队列并发。未指定 `thread_id` 时默认使用 `ephemeral: true`（不留档，传 `ephemeral: false` 可保留会话供后续续聊或分叉）；不支持 `codex_steer`，`token_usage` 可能为 `null`。 |
+| `codex_run` | 传入指令及已存在的绝对工作目录，默认立即返回 Job ID。可指定标题、模型、任意模型支持的推理强度（如 `persistent`）、权限（省略时遵循聊天 `default_sandbox`）、硬超时 `timeout_sec`、`output_schema`（JSON Schema 约束最终输出）和 `images`（最多 8 张本机图片绝对路径）；传入 `wait_sec`（0–120 秒）可同步等待短任务完成，超时未完则返回运行中详情且不会取消后台任务。传入原生 `thread_id` 可继续上一次会话，传入 `fork_thread_id` 可从已有会话分叉出独立线程并行探索（两者互斥）；设置 `ephemeral: true` 可创建不落盘的临时会话（省略时新建/分叉遵循聊天 `default_ephemeral`）。 |
+| `codex_review` | 专职只读原生代码审查（`review/start`），支持 `uncommitted_changes`（无需额外目标参数）、`base_branch`（必填 `branch`）、`commit`（必填 `sha`，可选 `commit_title`）和 `custom`（必填 `instructions`）四种审查目标，同样支持 `wait_sec`、`thread_id` 与队列并发。未指定 `thread_id` 时遵循聊天 `review_ephemeral`（默认 `true`，传 `ephemeral: false` 或关闭聊天“代码审查临时会话”可保留会话供后续续聊或分叉）；不支持 `codex_steer`，`token_usage` 可能为 `null`。 |
 | `codex_list` | 只读查看本聊天的任务摘要（含 `resumable`、实时 `token_usage`、健康状态 `health` 与活跃任务 `last_activity_age_sec`），返回当前 `concurrency` 与 `jobs`，不会唤起侧栏。支持可选的 `statuses`、`job_kind` 过滤与 `order`、`offset`、`limit` 排序切片。 |
 | `codex_result` | 传入单个 `job_id` 或多个 `job_ids`（二选一），等待并读取输出、错误、文件变更（含增删行数）、`has_diff`、`has_shell_commands`、`command_count`、`resumable`、`last_activity_age_sec` 及 Token 用量。`wait_sec` 支持最多 120 秒；传入 `job_ids` 时任一任务完成即刻返回 `ready` 与 `pending`。`include_events`（附带 `events`、`next_event_index` 与 `events_omitted`）、`since_event_index`（配合 `next_event_index` 增量拉取）、`tail_events`、`include_diff`、`include_commands`（增量事件及 diff/命令仅限单任务，支持识别常见 PowerShell 读取/列目录/搜索动作）可按需开启。`status`、`health`（`normal`/`retrying`/`quiet`/`checking`）与 `job_kind` 为英文枚举，`activity` 与事件文本为中文界面提示。 |
 | `codex_history` | 供侧栏分页读取当前 Job 对应的会话历史。 |
@@ -42,7 +42,7 @@ agy plugin list
 | `codex_cancel` | 传入单个 `job_id` 或多个 `job_ids`（二选一），取消排队任务或中断正在运行的原生 Turn。单任务模式对已结束任务幂等，额外返回 `cancelled` 与 `already_terminal` 布尔标记；批量模式并发中断并返回 `cancelled` 与 `already_terminal` 列表。 |
 | `codex_steer` | 给正在运行的原生 Turn 追加指令。若 30 秒内未收到确认，可查看原任务的活动；同一时间只发送一条待确认的指令，原生审查任务不支持此操作。 |
 | `codex_monitor` | 打开或刷新当前聊天的侧栏（`aux_pane`），返回摘要文本（`content`）与队列快照（`structuredContent`）。任务页约每 5 秒从 Worker 内存读取快照，轮询不调用模型。 |
-| `codex_settings` | 读取或部分更新当前聊天的默认值（`model`、`effort`、`concurrency`、`default_timeout_sec`；省略字段保持不变，`model` 和 `effort` 可传 `null` 交由 Codex 决定），并始终附带实际生效的 `effective_model` 与 `effective_effort`。 |
+| `codex_settings` | 读取或部分更新当前聊天的默认值（`model`、`effort`、`service_tier`、`default_sandbox`、`default_ephemeral`、`review_ephemeral`、`concurrency`、`default_timeout_sec`；省略字段保持不变，`model`、`effort` 和 `service_tier` 可传 `null` 交由 Codex 决定），并始终附带实际生效的 `effective_model`、`effective_effort` 与 `effective_service_tier`。 |
 | `codex_models` | 通过本机选用的 Codex 运行时刷新模型目录。传入 `refresh: false` 只读本次运行的目录缓存，返回值包含 `cached` 布尔字段标识是否已加载过目录。 |
 
 默认权限为 `read-only`，编辑需显式选择 `workspace-write`。Worker 使用 Codex 的原生沙箱并拒绝提权请求。

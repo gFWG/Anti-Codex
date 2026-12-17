@@ -126,10 +126,15 @@ async def test_effort_values_and_persistent(isolated_manager, tmp_path):
     assert updated == {
         "model": None,
         "effort": "persistent",
+        "service_tier": None,
+        "default_sandbox": "read-only",
+        "default_ephemeral": False,
+        "review_ephemeral": True,
         "concurrency": 2,
         "default_timeout_sec": MAX_TIMEOUT_SEC,
         "effective_model": None,
         "effective_effort": "persistent",
+        "effective_service_tier": None,
     }
     job = await server.codex_run(ctx, prompt="check", cwd=str(tmp_path), effort="future-tier")
     assert job["effort"] == "future-tier"
@@ -141,15 +146,27 @@ async def test_effort_values_and_persistent(isolated_manager, tmp_path):
 async def test_settings_patch_semantics_and_null_validation(isolated_manager):
     ctx = make_ctx("chat-patch")
     initial = await server.codex_settings(ctx, server.SettingsInput(
-        model="gpt-6.3-astra", effort="persistent", concurrency=4, default_timeout_sec=300,
+        model="gpt-6.3-astra",
+        effort="persistent",
+        service_tier="fast",
+        default_sandbox="workspace-write",
+        default_ephemeral=True,
+        review_ephemeral=False,
+        concurrency=4,
+        default_timeout_sec=300,
     ))
     assert initial == {
         "model": "gpt-6.3-astra",
         "effort": "persistent",
+        "service_tier": "fast",
+        "default_sandbox": "workspace-write",
+        "default_ephemeral": True,
+        "review_ephemeral": False,
         "concurrency": 4,
         "default_timeout_sec": 300,
         "effective_model": "gpt-6.3-astra",
         "effective_effort": "persistent",
+        "effective_service_tier": "fast",
     }
 
     # Partial update preserves untouched fields.
@@ -157,31 +174,49 @@ async def test_settings_patch_semantics_and_null_validation(isolated_manager):
     assert patched == {
         "model": "gpt-6.3-astra",
         "effort": "persistent",
+        "service_tier": "fast",
+        "default_sandbox": "workspace-write",
+        "default_ephemeral": True,
+        "review_ephemeral": False,
         "concurrency": 6,
         "default_timeout_sec": 300,
         "effective_model": "gpt-6.3-astra",
         "effective_effort": "persistent",
+        "effective_service_tier": "fast",
     }
 
     # Empty patch leaves everything unchanged.
     assert await server.codex_settings(ctx, server.SettingsInput()) == patched
 
-    # Explicit null clears model without clearing effort/concurrency/timeout.
-    cleared = await server.codex_settings(ctx, server.SettingsInput.model_validate({"model": None}))
+    # Explicit null clears model and service_tier without clearing non-nullable fields.
+    cleared = await server.codex_settings(
+        ctx, server.SettingsInput.model_validate({"model": None, "service_tier": None}),
+    )
     assert cleared == {
         "model": None,
         "effort": "persistent",
+        "service_tier": None,
+        "default_sandbox": "workspace-write",
+        "default_ephemeral": True,
+        "review_ephemeral": False,
         "concurrency": 6,
         "default_timeout_sec": 300,
         "effective_model": None,
         "effective_effort": "persistent",
+        "effective_service_tier": None,
     }
 
-    # Explicit null on non-nullable integers is rejected.
+    # Explicit null on non-nullable fields is rejected.
     with pytest.raises(ToolError, match="concurrency"):
         await server.codex_settings(ctx, server.SettingsInput.model_validate({"concurrency": None}))
     with pytest.raises(ToolError, match="default_timeout_sec"):
         await server.codex_settings(ctx, server.SettingsInput.model_validate({"default_timeout_sec": None}))
+    with pytest.raises(ToolError, match="default_sandbox"):
+        await server.codex_settings(ctx, server.SettingsInput.model_validate({"default_sandbox": None}))
+    with pytest.raises(ToolError, match="default_ephemeral"):
+        await server.codex_settings(ctx, server.SettingsInput.model_validate({"default_ephemeral": None}))
+    with pytest.raises(ToolError, match="review_ephemeral"):
+        await server.codex_settings(ctx, server.SettingsInput.model_validate({"review_ephemeral": None}))
 
 
 async def test_codex_result_and_codex_diff_filtering_and_bounds(isolated_manager, tmp_path):
@@ -352,7 +387,18 @@ async def test_stdio_persistence_across_server_restart(tmp_path):
         await session.initialize()
         updated = await session.call_tool(
             "codex_settings",
-            {"settings": {"model": "gpt-6.3-astra", "effort": "persistent", "concurrency": 3, "default_timeout_sec": 300}},
+            {
+                "settings": {
+                    "model": "gpt-6.3-astra",
+                    "effort": "persistent",
+                    "service_tier": "flex",
+                    "default_sandbox": "workspace-write",
+                    "default_ephemeral": True,
+                    "review_ephemeral": False,
+                    "concurrency": 3,
+                    "default_timeout_sec": 300,
+                }
+            },
             meta=chat_meta,
         )
         assert not updated.is_error
@@ -382,10 +428,15 @@ async def test_stdio_persistence_across_server_restart(tmp_path):
         assert _parse_payload(settings) == {
             "model": "gpt-6.3-astra",
             "effort": "persistent",
+            "service_tier": "flex",
+            "default_sandbox": "workspace-write",
+            "default_ephemeral": True,
+            "review_ephemeral": False,
             "concurrency": 3,
             "default_timeout_sec": 300,
             "effective_model": "gpt-6.3-astra",
             "effective_effort": "persistent",
+            "effective_service_tier": "flex",
         }
         listed = await session.call_tool("codex_list", {}, meta=chat_meta)
         data = _parse_payload(listed)
@@ -434,29 +485,56 @@ async def test_codex_run_p3_params_and_codex_review_tool(isolated_manager, tmp_p
 
 
 async def test_codex_settings_effective_defaults_and_codex_monitor_result(isolated_manager, tmp_path):
-    (tmp_path / "config.toml").write_text('model = "gpt-6.1-terra"\nmodel_reasoning_effort = "medium"\n', encoding="utf-8")
+    (tmp_path / "config.toml").write_text(
+        'model = "gpt-6.1-terra"\nmodel_reasoning_effort = "medium"\nservice_tier = "fast"\n',
+        encoding="utf-8",
+    )
 
     ctx = make_ctx("chat-effective")
     current = await server.codex_settings(ctx)
     assert current == {
         "model": None,
         "effort": None,
+        "service_tier": None,
+        "default_sandbox": "read-only",
+        "default_ephemeral": False,
+        "review_ephemeral": True,
         "concurrency": 2,
         "default_timeout_sec": MAX_TIMEOUT_SEC,
         "effective_model": "gpt-6.1-terra",
         "effective_effort": "medium",
+        "effective_service_tier": "fast",
     }
 
-    overridden = await server.codex_settings(ctx, server.SettingsInput(effort="high"))
+    overridden = await server.codex_settings(
+        ctx,
+        server.SettingsInput(
+            effort="high",
+            service_tier="flex",
+            default_sandbox="workspace-write",
+            default_ephemeral=True,
+            review_ephemeral=False,
+        ),
+    )
     assert overridden["effective_model"] == "gpt-6.1-terra"
     assert overridden["effective_effort"] == "high"
+    assert overridden["effective_service_tier"] == "flex"
 
-    await server.codex_run(ctx, prompt="fast", cwd=str(tmp_path), wait_sec=2)
+    run_job = await server.codex_run(ctx, prompt="fast", cwd=str(tmp_path), wait_sec=2)
+    assert run_job["sandbox"] == "workspace-write"
+    assert run_job["ephemeral"] is True
+    assert run_job["service_tier"] == "flex"
+
+    rev_job = await server.codex_review(ctx, cwd=str(tmp_path), wait_sec=2)
+    assert rev_job["sandbox"] == "read-only"
+    assert rev_job["ephemeral"] is False
+    assert rev_job["service_tier"] == "flex"
+
     monitor_res = await server.codex_monitor(ctx)
     assert monitor_res.is_error is False
-    assert "1 job(s), 0 active, concurrency 2" in monitor_res.content[0].text
+    assert "2 job(s), 0 active, concurrency 2" in monitor_res.content[0].text
     assert monitor_res.structured_content["concurrency"] == 2
-    assert len(monitor_res.structured_content["jobs"]) == 1
+    assert len(monitor_res.structured_content["jobs"]) == 2
 
 
 async def test_list_result_events_and_batch_cancel_tools(isolated_manager, tmp_path):

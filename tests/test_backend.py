@@ -479,6 +479,19 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(task, 3)
         self.assertTrue(closed.is_set())
 
+    async def test_service_tier_passed_when_set_and_omitted_when_none(self):
+        terminal = event("turn/completed", turn=NS(id="turn", status="completed", error=None))
+        job_default = Job()
+        default_client = await self.run_with(job_default, Handle([terminal]))
+        self.assertNotIn("service_tier", default_client.thread_options)
+        self.assertNotIn("service_tier", default_client.turn_options)
+
+        job_fast = Job()
+        job_fast.service_tier = "fast"
+        fast_client = await self.run_with(job_fast, Handle([terminal]))
+        self.assertEqual(fast_client.thread_options["service_tier"], "fast")
+        self.assertEqual(fast_client.turn_options["service_tier"], "fast")
+
 
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_handshake_cleanup_wakes_initialize_sent_after_reader_failure(self):
