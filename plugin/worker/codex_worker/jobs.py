@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import lifecycle
+from . import history, lifecycle
 
 if TYPE_CHECKING:
     from .store import PersistedJob
@@ -658,7 +658,11 @@ class Manager:
             self.chat_updated_at.setdefault(chat, loaded.chat_updated_at.get(chat, 0.0))
 
     def _persist_job(self, job: Job) -> None:
-        if self.store is not None:
+        if self.store is None:
+            return
+        if job.ephemeral and (job.done.is_set() or job.status in TERMINAL_MESSAGES):
+            self.store.delete_job(job.id)
+        else:
             self.store.save_job(job)
 
     def _chat(self, chat):
@@ -693,10 +697,15 @@ class Manager:
         self.queues[chat] = []
 
     def _evict(self, jobs):
-        old = min((j for j in jobs if j.done.is_set()), key=lambda j: j.ended_at or j.created_at, default=None)
+        old = min(
+            (j for j in jobs if j.done.is_set()),
+            key=lambda j: (0 if j.ephemeral else 1, j.ended_at or j.created_at),
+            default=None,
+        )
         if old is None:
             raise ValueError("job queue is full")
         self.queues[old.chat].remove(old)
+        history.drop_job_cursors(old.chat, old.id)
         if self.store is not None:
             self.store.delete_job(old.id)
 
@@ -1368,6 +1377,82 @@ class Manager:
             raise ValueError("任务已结束，调整指令的结果未确认。")
         pending.result()
         return job.summary()
+
+    def delete_job(self, chat, job_id) -> dict:
+        chat = self._chat(chat)
+        job_id = _text(job_id, "job_id", 64, True)
+        entries = self.queues.get(chat, [])
+        job = next((item for item in entries if item.id == job_id), None)
+        if job is None:
+            return {
+                "deleted_id": job_id,
+                "deleted_count": 0,
+                "already_absent": True,
+                "remaining_jobs": len(entries),
+            }
+        if not job.done.is_set() or job.status not in TERMINAL_MESSAGES:
+            raise ValueError("Cannot delete an active job")
+        entries.remove(job)
+        history.drop_job_cursors(chat, job.id)
+        if self.store is not None:
+            self.store.delete_job(job.id)
+        return {
+            "deleted_id": job.id,
+            "deleted_count": 1,
+            "already_absent": False,
+            "remaining_jobs": len(entries),
+        }
+
+    def clear_finished(self, chat) -> dict:
+        chat = self._chat(chat)
+        entries = self.queues.get(chat, [])
+        deleted_ids = []
+        kept = []
+        for job in entries:
+            if job.done.is_set() and job.status in TERMINAL_MESSAGES:
+                deleted_ids.append(job.id)
+            else:
+                kept.append(job)
+        if deleted_ids:
+            self.queues[chat] = kept
+            history.drop_job_cursors(chat, *deleted_ids)
+            if self.store is not None:
+                self.store.delete_jobs(chat, deleted_ids)
+        return {
+            "deleted_ids": deleted_ids,
+            "deleted_count": len(deleted_ids),
+            "remaining_jobs": len(kept),
+        }
+
+    def clear_all_finished(self) -> dict:
+        deleted_count = 0
+        active_ids: set[str] = set()
+        for chat, entries in list(self.queues.items()):
+            deleted_ids = []
+            kept = []
+            for job in entries:
+                if job.done.is_set() and job.status in TERMINAL_MESSAGES:
+                    deleted_ids.append(job.id)
+                else:
+                    kept.append(job)
+                    active_ids.add(job.id)
+            if deleted_ids:
+                self.queues[chat] = kept
+                history.drop_job_cursors(chat, *deleted_ids)
+                deleted_count += len(deleted_ids)
+        db_deleted = 0
+        if self.store is not None:
+            db_deleted = self.store.delete_all_finished_jobs(active_ids)
+            self.store.compact()
+        return {
+            "deleted_count": deleted_count,
+            "db_deleted_count": db_deleted,
+            "remaining_active_jobs": len(active_ids),
+        }
+
+    def compact_store(self) -> None:
+        if self.store is not None:
+            self.store.compact()
 
     async def shutdown(self):
         self.closed = True

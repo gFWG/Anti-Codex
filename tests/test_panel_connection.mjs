@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { setImmediate as flush } from "node:timers/promises";
 import test from "node:test";
 import { PanelConnection } from "../frontend/connection.mjs";
-import { classifyCommand, fitFileAndDir, fitMiddlePath, selectTimelineEvents, summarizeFileChanges, toRelativePath } from "../frontend/view-helpers.mjs";
+import { classifyCommand, fitFileAndDir, fitMiddlePath, selectTimelineEvents, sortJobsForDisplay, summarizeFileChanges, toRelativePath } from "../frontend/view-helpers.mjs";
 
 function setup(t, app, overrides = {}) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -412,4 +412,40 @@ test("classifyCommand maps command status and exit_code into running/ok/fail", (
     classifyCommand({ command: "false", status: "completed", exit_code: 1 }),
     { state: "fail", prefix: "Failed ", badge: "code 1" },
   );
+});
+
+test("sortJobsForDisplay groups running, completed, and failed jobs with expected timestamp order", () => {
+  const input = [
+    { id: "fail-old", status: "failed", created_at: 10, ended_at: 20 },
+    { id: "done-old", status: "completed", created_at: 15, ended_at: 30 },
+    { id: "q-2", status: "queued", created_at: 45, started_at: null },
+    { id: "run-old", status: "running", created_at: 35, started_at: 40 },
+    { id: "cancel-new", status: "cancelled", created_at: 50, ended_at: 90 },
+    { id: "done-new", status: "completed", created_at: 60, ended_at: 80 },
+    { id: "run-new", status: "starting", created_at: 55, started_at: 70 },
+    { id: "q-1", status: "queued", created_at: 42, started_at: null },
+    { id: "int-mid", status: "interrupted", created_at: 50, ended_at: null },
+    { id: "cancelling", status: "cancelling", created_at: 65, started_at: 85 },
+  ];
+  const snapshot = input.map(item => item.id);
+  const sorted = sortJobsForDisplay(input);
+
+  // Input array must remain untouched.
+  assert.deepEqual(input.map(item => item.id), snapshot);
+
+  // Group 0: active started (started_at desc) -> queued (created_at asc)
+  // Group 1: completed (ended_at desc)
+  // Group 2: failed / cancelled / interrupted (ended_at ?? created_at desc)
+  assert.deepEqual(sorted.map(item => item.id), [
+    "cancelling",
+    "run-new",
+    "run-old",
+    "q-1",
+    "q-2",
+    "done-new",
+    "done-old",
+    "cancel-new",
+    "int-mid",
+    "fail-old",
+  ]);
 });

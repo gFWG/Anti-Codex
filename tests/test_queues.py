@@ -904,3 +904,80 @@ async def test_cancel_many_concurrency_and_queue_race(tmp_path):
         assert (await m.result("a", locked["id"], wait_sec=1))["status"] == "cancelled"
     finally:
         await m.shutdown()
+
+
+async def test_eviction_prefers_ephemeral_and_delete_clear_methods(tmp_path):
+    from codex_worker.jobs import MAX_CHAT_JOBS
+    from codex_worker.store import StateStore
+
+    gates = {}
+
+    async def runner(job):
+        job.status = "running"
+        if job.prompt == "wait":
+            gates[job.id] = asyncio.Event()
+            await gates[job.id].wait()
+
+    store = StateStore(tmp_path / "state.db")
+    m = Manager(runner, store=store)
+    m.configure("chat-A", concurrency=1)
+    m.configure("chat-B", concurrency=2)
+    try:
+        # Fill chat-A with 1 persistent job first, then ephemeral jobs up to MAX_CHAT_JOBS.
+        persisted = m.submit("chat-A", prompt="keep", cwd=str(tmp_path), ephemeral=False)
+        await m.result("chat-A", persisted["id"], wait_sec=1)
+
+        ephs = []
+        for idx in range(MAX_CHAT_JOBS - 1):
+            ej = m.submit("chat-A", prompt=f"eph-{idx}", cwd=str(tmp_path), ephemeral=True)
+            await m.result("chat-A", ej["id"], wait_sec=1)
+            ephs.append(ej["id"])
+
+        # Adding one more job evicts the oldest ephemeral job, preserving the older persistent one.
+        extra = m.submit("chat-A", prompt="extra", cwd=str(tmp_path), ephemeral=False)
+        await m.result("chat-A", extra["id"], wait_sec=1)
+        ids_a = [j["id"] for j in m.list("chat-A")["jobs"]]
+        assert persisted["id"] in ids_a
+        assert ephs[0] not in ids_a
+
+        # Active job cannot be deleted; finished job can be deleted idempotently.
+        active = m.submit("chat-A", prompt="wait", cwd=str(tmp_path))
+        await asyncio.sleep(0)
+        with pytest.raises(ValueError, match="Cannot delete an active job"):
+            m.delete_job("chat-A", active["id"])
+
+        # Chat isolation: deleting chat-A job from chat-B is absent/no-op.
+        foreign = m.delete_job("chat-B", extra["id"])
+        assert foreign == {
+            "deleted_id": extra["id"], "deleted_count": 0, "already_absent": True, "remaining_jobs": 0,
+        }
+
+        deleted = m.delete_job("chat-A", extra["id"])
+        assert deleted["deleted_count"] == 1 and deleted["already_absent"] is False
+        again = m.delete_job("chat-A", extra["id"])
+        assert again["deleted_count"] == 0 and again["already_absent"] is True
+
+        # clear_finished(chat-A) removes only finished jobs in chat-A, leaving active and chat-B untouched.
+        b_done = m.submit("chat-B", prompt="b-done", cwd=str(tmp_path), ephemeral=False)
+        await m.result("chat-B", b_done["id"], wait_sec=1)
+        cleared_a = m.clear_finished("chat-A")
+        assert cleared_a["deleted_count"] == MAX_CHAT_JOBS - 2
+        assert [j["id"] for j in m.list("chat-A")["jobs"]] == [active["id"]]
+        assert [j["id"] for j in m.list("chat-B")["jobs"]] == [b_done["id"]]
+
+        # Idempotent when no finished jobs remain.
+        assert m.clear_finished("chat-A") == {"deleted_ids": [], "deleted_count": 0, "remaining_jobs": 1}
+
+        # clear_all_finished clears finished jobs across all chats while keeping active jobs & preferences.
+        cleared_all = m.clear_all_finished()
+        assert cleared_all["deleted_count"] == 1
+        assert cleared_all["remaining_active_jobs"] == 1
+        assert [j["id"] for j in m.list("chat-A")["jobs"]] == [active["id"]]
+        assert m.list("chat-B")["jobs"] == []
+        assert m.settings("chat-A")["concurrency"] == 1
+        assert m.settings("chat-B")["concurrency"] == 2
+
+        gates[active["id"]].set()
+        await m.result("chat-A", active["id"], wait_sec=1)
+    finally:
+        await m.shutdown()

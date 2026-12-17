@@ -221,7 +221,7 @@ async def test_ephemeral_history_short_circuits_without_opening_client(monkeypat
     install_reader(monkeypatch, reader)
     eph_job = job(ephemeral=True, initial_prompt="ephemeral question", output="ephemeral answer")
     result = await history.read_history("chat", eph_job)
-    assert result["notice"] == history._EPHEMERAL_NOTICE
+    assert result["notice"] is None
     assert result["next_cursor"] is None
     assert [m["text"] for m in result["turns"][0]["messages"]] == ["ephemeral question", "ephemeral answer"]
     assert not reader.reads
@@ -247,3 +247,32 @@ async def test_multimodal_and_review_items_render_in_history(monkeypatch):
         ("user", "[代码审查] current changes"),
         ("assistant", "No bugs found."),
     ]
+
+
+async def test_drop_and_clear_cursors_reclaim_cache_bytes(monkeypatch):
+    history.clear_cursors()
+    reader = Reader({
+        None: ([turn("current", user("u", "hi")), turn("older", answer("a", "old"))], "next-cur"),
+    })
+    install_reader(monkeypatch, reader)
+    j1 = job(id="job-1", chat="chat-a")
+    j2 = job(id="job-2", chat="chat-a")
+    j3 = job(id="job-1", chat="chat-b")
+
+    res1 = await history.read_history("chat-a", j1)
+    res2 = await history.read_history("chat-a", j2)
+    res3 = await history.read_history("chat-b", j3)
+    assert len(history._cursors) == 3
+    assert history._cursor_bytes > 0
+
+    history.drop_job_cursors("chat-a", "job-1")
+    with pytest.raises(history.HistoryCursorExpired):
+        await history.read_history("chat-a", j1, res1["next_cursor"])
+    # Same job_id in another chat and sibling job in same chat remain valid.
+    assert history._get_cursor(("chat-a", j2.id, j2.thread_id, j2.turn_id), res2["next_cursor"]) is not None
+    assert history._get_cursor(("chat-b", j3.id, j3.thread_id, j3.turn_id), res3["next_cursor"]) is not None
+
+    cleared = history.clear_cursors()
+    assert cleared == 2
+    assert len(history._cursors) == 0
+    assert history._cursor_bytes == 0

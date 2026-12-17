@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 import sqlite3
 import sys
@@ -53,9 +54,15 @@ async def test_persist_and_reload_settings_and_jobs_across_restarts(tmp_path):
         concurrency=4,
         default_timeout_sec=600,
     )
-    done_job = m1.submit("chat-A", prompt="secret prompt", cwd=str(tmp_path), title="Done Task", sandbox="workspace-write")
+    done_job = m1.submit(
+        "chat-A", prompt="secret prompt", cwd=str(tmp_path), title="Done Task",
+        sandbox="workspace-write", ephemeral=False,
+    )
     detail = await m1.result("chat-A", done_job["id"], 1, include_diff=True, include_commands=True)
     assert detail["status"] == "completed"
+    eph_done = m1.submit("chat-A", prompt="eph prompt", cwd=str(tmp_path), title="Eph Done", sandbox="workspace-write")
+    assert (await m1.result("chat-A", eph_done["id"], 1))["status"] == "completed"
+    assert any(item["id"] == eph_done["id"] for item in m1.list("chat-A")["jobs"])
     store1.close()
 
     # Simulate an ungraceful crash leaving queued / starting / running rows in SQLite.
@@ -99,6 +106,7 @@ async def test_persist_and_reload_settings_and_jobs_across_restarts(tmp_path):
     listed = m2.list("chat-A")
     assert listed["concurrency"] == 4
     by_id = {item["id"]: item for item in listed["jobs"]}
+    assert eph_done["id"] not in by_id
     assert by_id[done_job["id"]]["status"] == "completed"
     assert by_id[done_job["id"]]["restored"] is True
     assert by_id[done_job["id"]]["token_usage"] == {"input_tokens": 11, "output_tokens": 7, "total_tokens": 18}
@@ -309,11 +317,17 @@ async def test_v1_to_v2_migration_and_p3_metadata_persistence(tmp_path):
     await mgr.result("chat-v1", forked["id"], 1)
     rev = mgr.submit_review("chat-v1", cwd=str(tmp_path), target_type="uncommitted_changes")
     await mgr.result("chat-v1", rev["id"], 1)
+    kept_rev = mgr.submit_review("chat-v1", cwd=str(tmp_path), target_type="uncommitted_changes", ephemeral=False)
+    await mgr.result("chat-v1", kept_rev["id"], 1)
+    in_mem = {j["id"]: j for j in mgr.list("chat-v1")["jobs"]}
+    assert in_mem[forked["id"]]["ephemeral"] is True
+    assert in_mem[forked["id"]]["forked_from_thread_id"] == src_tid
+    assert in_mem[rev["id"]]["job_kind"] == "review"
     await mgr.shutdown()
 
-    # Simulate an interrupted ephemeral job and verify dedicated restart error message.
+    # Simulate an interrupted ephemeral job and a legacy completed ephemeral row in SQLite.
     with sqlite3.connect(db_path) as raw:
-        raw.execute(
+        raw.executemany(
             """
             INSERT INTO job_index (
                 id, chat, title, status, model, effort, cwd, sandbox, timeout_sec,
@@ -322,23 +336,37 @@ async def test_v1_to_v2_migration_and_p3_metadata_persistence(tmp_path):
                 command_count, ephemeral, forked_from_thread_id, job_kind, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (
-                "eph-crash", "chat-v1", "Crashed Review", "running", None, None,
-                str(tmp_path), "read-only", 600.0, eph_tid, "turn-x",
-                200.0, 201.0, None, 202.0, "开始代码审查", None, None, "[]", 0, 0,
-                1, src_tid, "review", 202.0,
-            ),
+            [
+                (
+                    "eph-crash", "chat-v1", "Crashed Review", "running", None, None,
+                    str(tmp_path), "read-only", 600.0, eph_tid, "turn-x",
+                    200.0, 201.0, None, 202.0, "开始代码审查", None, None, "[]", 0, 0,
+                    1, src_tid, "review", 202.0,
+                ),
+                (
+                    "eph-legacy-done", "chat-v1", "Legacy Eph Done", "completed", None, None,
+                    str(tmp_path), "read-only", 600.0, eph_tid, "turn-y",
+                    205.0, 206.0, 207.0, 207.0, "已完成", None, None, "[]", 0, 0,
+                    1, None, "turn", 207.0,
+                ),
+            ],
         )
 
     store2 = StateStore(db_path)
     mgr2 = Manager(runner, store=store2)
     by_id = {j["id"]: j for j in mgr2.list("chat-v1")["jobs"]}
-    assert by_id[forked["id"]]["ephemeral"] is True
-    assert by_id[forked["id"]]["forked_from_thread_id"] == src_tid
-    assert by_id[rev["id"]]["job_kind"] == "review"
+    assert forked["id"] not in by_id
+    assert rev["id"] not in by_id
+    assert "eph-legacy-done" not in by_id
+    assert by_id[kept_rev["id"]]["job_kind"] == "review"
+    assert by_id[kept_rev["id"]]["ephemeral"] is False
     assert by_id["eph-crash"]["status"] == "interrupted"
     assert "临时会话" in mgr2.get_job("chat-v1", "eph-crash").error
     await mgr2.shutdown()
+
+    # Startup load remained read-only for the legacy row in SQLite.
+    with sqlite3.connect(db_path) as raw:
+        assert raw.execute("SELECT id FROM job_index WHERE id = 'eph-legacy-done'").fetchone() == ("eph-legacy-done",)
 
 
 def test_default_lock_released_on_close(monkeypatch, tmp_path, capsys):
@@ -429,4 +457,49 @@ async def test_restored_terminal_times_and_thread_ids(tmp_path, capsys):
                            thread_id="12345678-1234-1234-1234-123456789abc")
     assert jobs["0"] not in mgr.queues["chat"]
     await mgr.result("chat", submitted["id"], 1)
+    await mgr.shutdown()
+
+
+async def test_store_batch_delete_and_compact_preserve_settings_and_active_rows(tmp_path):
+    db_path = tmp_path / "state.db"
+    store = StateStore(db_path)
+    gate = asyncio.Event()
+
+    async def runner(job):
+        job.status = "running"
+        if job.prompt == "wait":
+            await gate.wait()
+
+    mgr = Manager(runner, store=store)
+    mgr.configure("chat-A", concurrency=3)
+    mgr.configure("chat-B", concurrency=4)
+
+    a1 = mgr.submit("chat-A", prompt="done1", cwd=str(tmp_path))
+    a2 = mgr.submit("chat-A", prompt="done2", cwd=str(tmp_path))
+    b1 = mgr.submit("chat-B", prompt="done3", cwd=str(tmp_path))
+    await asyncio.gather(
+        mgr.result("chat-A", a1["id"], 1),
+        mgr.result("chat-A", a2["id"], 1),
+        mgr.result("chat-B", b1["id"], 1),
+    )
+
+    active = mgr.submit("chat-A", prompt="wait", cwd=str(tmp_path))
+    await asyncio.sleep(0)
+
+    store.delete_jobs("chat-A", [a1["id"], a2["id"]])
+    with sqlite3.connect(db_path) as raw:
+        ids = {row[0] for row in raw.execute("SELECT id FROM job_index").fetchall()}
+        assert ids == {b1["id"], active["id"]}
+
+    deleted = store.delete_all_finished_jobs({active["id"]})
+    assert deleted == 1
+    store.compact()
+
+    with sqlite3.connect(db_path) as raw:
+        ids = {row[0] for row in raw.execute("SELECT id FROM job_index").fetchall()}
+        chats = {row[0] for row in raw.execute("SELECT chat FROM chat_settings").fetchall()}
+        assert ids == {active["id"]}
+        assert chats == {"chat-A", "chat-B"}
+
+    gate.set()
     await mgr.shutdown()

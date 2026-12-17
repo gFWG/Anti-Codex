@@ -47,6 +47,7 @@
     .health { margin: 0 12px 8px; color: var(--accent); font-size: 12px; }
     .jobs { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
     .job, .settings-form { min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }
+    .job[data-ephemeral="true"] { border: 2px dashed color-mix(in srgb, var(--muted) 45%, var(--line)); }
     .empty { padding: 22px 12px; text-align: center; color: var(--muted); }
     .job-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 3px 10px; padding: 12px 12px 7px; }
     .job-title { font-size: 14px; font-weight: 650; overflow-wrap: anywhere; }
@@ -70,12 +71,42 @@
     .job[data-status="interrupted"] { --status-color: var(--warn); }
     .job-meta { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 2px 7px; align-items: baseline; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
     .job-meta code { font-size: inherit; }
-    .job-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 5px 9px; padding: 0 12px 10px; }
-    .expand, .cancel { border-radius: 6px; font-size: 12px; }
-    .expand { display: inline-flex; align-items: center; gap: 4px; padding: 4px 3px; color: var(--accent); border: 0; background: transparent; font-weight: 600; }
+    .job-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 5px 9px; padding: 0 12px 10px; min-height: 34px; }
+    .job-action-group, .delete-controls, .tasks-bar-actions, .maintenance-actions { display: inline-flex; align-items: center; gap: 4px; }
+    .expand { border-radius: 6px; font-size: 12px; display: inline-flex; align-items: center; gap: 4px; padding: 4px 3px; color: var(--accent); border: 0; background: transparent; font-weight: 600; }
     .expand[aria-expanded="true"] svg { transform: rotate(180deg); }
-    .cancel { padding: 4px 8px; border: 1px solid var(--line); background: var(--surface); }
-    :is(.expand, .cancel):hover { background: var(--fill); }
+    .expand:hover { background: var(--fill); }
+    .icon-btn {
+      display: inline-grid;
+      place-items: center;
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      border: 1px solid transparent;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--muted);
+      transition: background-color .12s ease, color .12s ease, border-color .12s ease;
+    }
+    .icon-btn:hover:not(:disabled) { background: var(--fill); color: var(--ink); }
+    .icon-btn-outline { border-color: var(--line); background: var(--surface); }
+    .icon-btn-danger {
+      border-color: color-mix(in srgb, var(--danger) 45%, var(--line));
+      background: color-mix(in srgb, var(--danger) 12%, var(--surface));
+      color: var(--danger);
+    }
+    .icon-btn-danger:hover:not(:disabled) {
+      background: color-mix(in srgb, var(--danger) 20%, var(--surface));
+      color: var(--danger);
+    }
+    .icon-btn svg { width: 15px; height: 15px; flex: 0 0 15px; }
+    .tasks-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 2px; margin-bottom: 8px; min-height: 28px; }
+    .tasks-summary { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+    .maintenance-card { margin-top: 10px; display: grid; gap: 10px; }
+    .maintenance-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 28px; }
+    .maintenance-label-wrap { display: flex; align-items: baseline; gap: 8px; min-width: 0; flex-wrap: wrap; }
+    .maintenance-label { font-weight: 600; }
+    .maintenance-state { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
     .detail { border-top: 1px solid var(--line); min-width: 0; }
     .detail-nav { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px; margin: 10px 12px 0; padding: 3px; border-radius: 8px; background: var(--bg); }
     .detail-nav button { padding: 5px 4px; border: 1px solid transparent; border-radius: 5px; background: transparent; color: var(--muted); font-size: 12px; }
@@ -205,6 +236,7 @@
     .save:hover:not(:disabled) { filter: brightness(.92); }
     @media (pointer: coarse) {
       :is(button, input:not([type="checkbox"]), select) { min-height: 44px; }
+      .icon-btn { width: 44px; min-width: 44px; height: 44px; }
       :is(input:not([type="checkbox"]), select) { font-size: 16px; }
       .model-row { grid-template-columns: minmax(0, 1fr) 44px; }
     }
@@ -225,6 +257,10 @@
     <section id="tasks" aria-label="任务">
       <p id="task-notice" class="notice" role="status"></p>
       <p id="action-notice" class="notice" role="alert"></p>
+      <div id="tasks-bar" class="tasks-bar" hidden>
+        <span id="tasks-summary" class="tasks-summary"></span>
+        <div id="tasks-bar-actions" class="tasks-bar-actions"></div>
+      </div>
       <div id="jobs" class="jobs"></div>
     </section>
     <section id="settings" aria-label="设置" hidden>
@@ -297,6 +333,23 @@
           </div>
         </fieldset>
       </form>
+      <div id="maintenance-card" class="settings-form maintenance-card" aria-label="数据维护">
+        <div class="maintenance-row">
+          <div class="maintenance-label-wrap">
+            <span class="maintenance-label">本地缓存</span>
+            <span id="cache-state" class="maintenance-state" role="status"></span>
+          </div>
+          <div id="cache-actions" class="maintenance-actions"></div>
+        </div>
+        <div class="maintenance-row">
+          <div class="maintenance-label-wrap">
+            <span class="maintenance-label">全部历史记录</span>
+            <span id="history-clear-state" class="maintenance-state" role="status"></span>
+          </div>
+          <div id="history-clear-actions" class="maintenance-actions"></div>
+        </div>
+        <p id="maintenance-notice" class="settings-message" role="alert"></p>
+      </div>
     </section>
   </main>
   <template id="job-template">
@@ -309,7 +362,10 @@
       <p class="health" hidden></p>
       <div class="job-actions">
         <button class="expand" type="button" aria-expanded="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg><span>查看详情</span></button>
-        <button class="cancel" type="button" hidden>取消任务</button>
+        <div class="job-action-group">
+          <button class="cancel icon-btn icon-btn-outline" type="button" aria-label="取消任务" title="取消任务" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg></button>
+          <span class="delete-controls" hidden></span>
+        </div>
       </div>
       <div class="detail" hidden>
         <nav class="detail-nav" aria-label="详情分区">

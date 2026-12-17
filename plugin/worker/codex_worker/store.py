@@ -362,6 +362,8 @@ class StateStore:
                 forked_from_thread_id = _thread_uuid(row, "forked_from_thread_id")
                 job_kind = row["job_kind"] if row["job_kind"] in ("turn", "review") else "turn"
 
+                if ephemeral and status in TERMINAL_MESSAGES:
+                    continue
                 if ended_at is None:
                     ended_at = next(t for t in (last_event_at, started_at, created_at) if t is not None)
                 if status not in TERMINAL_MESSAGES:
@@ -566,6 +568,47 @@ class StateStore:
                 self._conn.execute("DELETE FROM job_index WHERE id = ?", (job_id,))
         except sqlite3.Error as exc:
             _warn(f"Failed to delete job {job_id}: {exc}")
+
+    def delete_jobs(self, chat: str, job_ids: list[str]) -> None:
+        if self._conn is None or not job_ids:
+            return
+        placeholders = ",".join("?" for _ in job_ids)
+        try:
+            with self._conn:
+                self._conn.execute(
+                    f"DELETE FROM job_index WHERE chat = ? AND id IN ({placeholders})",
+                    (chat, *job_ids),
+                )
+        except sqlite3.Error as exc:
+            _warn(f"Failed to delete jobs for {chat}: {exc}")
+
+    def delete_all_finished_jobs(self, active_job_ids: set[str]) -> int:
+        if self._conn is None:
+            return 0
+        try:
+            with self._conn:
+                if not active_job_ids:
+                    cursor = self._conn.execute("DELETE FROM job_index")
+                else:
+                    ordered = tuple(sorted(active_job_ids))
+                    placeholders = ",".join("?" for _ in ordered)
+                    cursor = self._conn.execute(
+                        f"DELETE FROM job_index WHERE id NOT IN ({placeholders})",
+                        ordered,
+                    )
+                return max(0, int(cursor.rowcount or 0))
+        except sqlite3.Error as exc:
+            _warn(f"Failed to clear finished jobs: {exc}")
+            return 0
+
+    def compact(self) -> None:
+        if self._conn is None:
+            return
+        try:
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            self._conn.execute("VACUUM")
+        except sqlite3.Error as exc:
+            _warn(f"Failed to compact state database: {exc}")
 
     def delete_chat(self, chat: str) -> None:
         if self._conn is None:

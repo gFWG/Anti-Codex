@@ -93,6 +93,13 @@ class ModelCatalog:
         if not task.cancelled():
             task.exception()
 
+    def clear_cache(self) -> int:
+        """Clear the in-memory model list cache without cancelling an in-flight refresh."""
+        count = len(self._models)
+        self._models = []
+        self._loaded = False
+        return count
+
     async def shutdown(self):
         pending = self._pending
         if pending is not None:

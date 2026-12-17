@@ -259,3 +259,49 @@ export function summarizeFileChanges(files, filesOmitted = 0, collapseThreshold 
     defaultCollapsed: entries.length > collapseThreshold,
   };
 }
+
+const ACTIVE_SORT_STATUSES = new Set(["queued", "starting", "running", "cancelling"]);
+const COMPLETED_SORT_STATUSES = new Set(["completed", "succeeded"]);
+
+function jobDisplayGroup(status) {
+  if (ACTIVE_SORT_STATUSES.has(status)) return 0;
+  if (COMPLETED_SORT_STATUSES.has(status)) return 1;
+  return 2;
+}
+
+function finiteTs(value) {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+export function sortJobsForDisplay(jobs) {
+  if (!Array.isArray(jobs)) return [];
+  return [...jobs].sort((a, b) => {
+    const groupA = jobDisplayGroup(a?.status);
+    const groupB = jobDisplayGroup(b?.status);
+    if (groupA !== groupB) return groupA - groupB;
+
+    const createdA = finiteTs(a?.created_at) ?? 0;
+    const createdB = finiteTs(b?.created_at) ?? 0;
+
+    if (groupA === 0) {
+      const startedA = finiteTs(a?.started_at);
+      const startedB = finiteTs(b?.started_at);
+      if ((startedA !== null) !== (startedB !== null)) {
+        return startedA !== null ? -1 : 1;
+      }
+      if (startedA !== null && startedB !== null) {
+        if (startedA !== startedB) return startedB - startedA;
+        if (createdA !== createdB) return createdB - createdA;
+      } else if (createdA !== createdB) {
+        return createdA - createdB;
+      }
+      return String(a?.id ?? "").localeCompare(String(b?.id ?? ""));
+    }
+
+    const endedA = finiteTs(a?.ended_at) ?? createdA;
+    const endedB = finiteTs(b?.ended_at) ?? createdB;
+    if (endedA !== endedB) return endedB - endedA;
+    if (createdA !== createdB) return createdB - createdA;
+    return String(a?.id ?? "").localeCompare(String(b?.id ?? ""));
+  });
+}

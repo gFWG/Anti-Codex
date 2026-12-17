@@ -32,7 +32,6 @@ _EXPIRED = "历史游标已失效，请重新加载历史。"
 _SEEKING = "正在定位此任务在会话中的轮次。"
 _UNAVAILABLE = "Codex 暂无此任务的可读历史。"
 _READ_FAILED = "读取 Codex 历史失败，请重试。"
-_EPHEMERAL_NOTICE = "临时会话（ephemeral）不写入 Codex 历史，仅展示本次内存记录。"
 
 
 class HistoryCursorExpired(ValueError):
@@ -112,6 +111,26 @@ def _get_cursor(scope: _Scope, cursor: str) -> _Position:
         raise HistoryCursorExpired(_EXPIRED)
     _cursors.move_to_end(cursor)
     return entry[1]
+
+
+def drop_job_cursors(chat: str, *job_ids: str) -> None:
+    """Drop cached history pagination cursors belonging to the given job IDs."""
+    global _cursor_bytes
+    if not job_ids:
+        return
+    targets = set(job_ids)
+    victims = [key for key, (scope, _, _) in _cursors.items() if scope[0] == chat and scope[1] in targets]
+    for key in victims:
+        _cursor_bytes = max(0, _cursor_bytes - _cursors.pop(key)[2])
+
+
+def clear_cursors() -> int:
+    """Clear all cached history pagination cursors."""
+    global _cursor_bytes
+    count = len(_cursors)
+    _cursors.clear()
+    _cursor_bytes = 0
+    return count
 
 
 def _native_messages(turn: Turn) -> list[_Message]:
@@ -275,7 +294,7 @@ async def read_history(owner_chat: str, job: Job, cursor: str | None = None) -> 
     if not job.thread_id or not job.turn_id:
         return _pack(scope, _Buffer((_display_turn(None, job),), None))
     if getattr(job, "ephemeral", False):
-        return _pack(scope, _Buffer((_display_turn(None, job),), None), _EPHEMERAL_NOTICE)
+        return _pack(scope, _Buffer((_display_turn(None, job),), None))
 
     try:
         async with asyncio.timeout(_READ_TIMEOUT), _readers:

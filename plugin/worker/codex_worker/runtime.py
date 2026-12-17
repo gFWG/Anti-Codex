@@ -6,6 +6,7 @@ from contextvars import ContextVar
 from importlib.metadata import version
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -431,6 +432,74 @@ async def check_cli():
                                            approval_mode=ApprovalMode.deny_all, ephemeral=True)
         if not thread.id:
             raise RuntimeError("Local CLI did not return a thread ID")
+
+
+def _entry_size(path: Path) -> int:
+    if path.is_symlink():
+        return 0
+    if path.is_file():
+        return path.stat().st_size
+    total = 0
+    for root, _, filenames in os.walk(path, followlinks=False):
+        root_path = Path(root)
+        for name in filenames:
+            try:
+                candidate = root_path / name
+                if not candidate.is_symlink():
+                    total += candidate.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def clear_local_cache() -> dict[str, int]:
+    """Safely remove stale runtime/temp/corrupt cache entries under PLUGIN_DATA."""
+    raw = os.environ.get("PLUGIN_DATA")
+    if not isinstance(raw, str) or not raw.strip():
+        return {"removed_files": 0, "freed_bytes": 0}
+    data = Path(raw.strip())
+    if not data.is_dir():
+        return {"removed_files": 0, "freed_bytes": 0}
+    try:
+        current_runtime = f"runtime-{version('openai-codex')}-{sys.platform}"
+    except Exception:
+        current_runtime = None
+
+    removed_files = 0
+    freed_bytes = 0
+    for entry in data.iterdir():
+        name = entry.name
+        if name in ("venv", "state.lock", "state.db", "state.db-wal", "state.db-shm", "state.db-journal", current_runtime):
+            continue
+        should_remove = False
+        try:
+            is_dir = entry.is_dir() and not entry.is_symlink()
+            is_file = entry.is_file() and not entry.is_symlink()
+        except OSError:
+            continue
+        if is_dir:
+            if name == "check":
+                should_remove = True
+            elif name.startswith("runtime-") and current_runtime is not None and name != current_runtime:
+                should_remove = True
+            elif name.startswith("install-") and not _install_lock.locked():
+                should_remove = True
+        elif is_file and name.startswith("state.db.corrupt-"):
+            should_remove = True
+
+        if not should_remove:
+            continue
+        try:
+            size = _entry_size(entry)
+            if is_dir:
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+            removed_files += 1
+            freed_bytes += size
+        except OSError:
+            pass
+    return {"removed_files": removed_files, "freed_bytes": freed_bytes}
 
 
 if __name__ == "__main__":

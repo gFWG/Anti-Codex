@@ -21,7 +21,7 @@ async def smoke(root, data, work, discovery_only=False):
         assert tools.keys() == {
             "codex_monitor", "codex_run", "codex_review", "codex_result", "codex_cancel",
             "codex_steer", "codex_list", "codex_settings", "codex_models",
-            "codex_history", "codex_diff",
+            "codex_history", "codex_diff", "codex_delete_jobs", "codex_cleanup",
         }, tools.keys()
         assert all(tool.annotations and tool.annotations.open_world_hint is False for tool in tools.values())
         assert tools["codex_list"].annotations.read_only_hint is True
@@ -34,16 +34,17 @@ async def smoke(root, data, work, discovery_only=False):
         assert "enum" not in json.dumps(tools["codex_run"].input_schema["properties"]["effort"])
         monitor_meta = tools["codex_monitor"].meta
         assert monitor_meta["com.google.antigravity/ui"]["entrypoints"][0]["type"] == "aux_pane"
-        assert tools["codex_history"].meta["ui"] == {
-            "resourceUri": "ui://codex-worker/monitor.html", "visibility": ["app"],
-        }
-        assert tools["codex_diff"].meta["ui"] == {
-            "resourceUri": "ui://codex-worker/monitor.html", "visibility": ["app"],
-        }
+        for app_tool in ("codex_history", "codex_diff", "codex_delete_jobs", "codex_cleanup"):
+            assert tools[app_tool].meta["ui"] == {
+                "resourceUri": "ui://codex-worker/monitor.html", "visibility": ["app"],
+            }
         html = await session.read_resource("ui://codex-worker/monitor.html")
         ui = html.contents[0].text
         assert len(ui.encode("utf-8")) < 10 * 1024 * 1024
-        assert all(tool in ui for tool in ("codex_result", "codex_settings", "codex_models", "codex_history", "codex_diff"))
+        assert all(tool in ui for tool in (
+            "codex_result", "codex_settings", "codex_models", "codex_history",
+            "codex_diff", "codex_delete_jobs", "codex_cleanup",
+        ))
         assert "waiting_for_conversation" in ui and "missing_conversation_id" in ui
         assert "<!--bundle-->" not in ui and "codex://threads/" not in ui
 

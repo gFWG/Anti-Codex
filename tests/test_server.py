@@ -51,13 +51,16 @@ async def isolated_manager(monkeypatch, tmp_path):
 async def test_tool_schemas_annotations_and_visibility():
     tools = {tool.name: tool for tool in await server.mcp.list_tools()}
     assert set(tools) == {
-        "codex_monitor", "codex_history", "codex_diff", "codex_run", "codex_review",
-        "codex_list", "codex_settings", "codex_models", "codex_result", "codex_cancel", "codex_steer",
+        "codex_monitor", "codex_history", "codex_diff", "codex_delete_jobs", "codex_cleanup",
+        "codex_run", "codex_review", "codex_list", "codex_settings", "codex_models", "codex_result",
+        "codex_cancel", "codex_steer",
     }
     expected = {
         "codex_monitor": (True, False, True, False),
         "codex_history": (True, False, True, False),
         "codex_diff": (True, False, True, False),
+        "codex_delete_jobs": (False, True, True, False),
+        "codex_cleanup": (False, True, True, False),
         "codex_models": (True, False, True, False),
         "codex_result": (True, False, True, False),
         "codex_list": (True, False, True, False),
@@ -114,10 +117,11 @@ async def test_tool_schemas_annotations_and_visibility():
         desc = prop_schema.get("description")
         assert isinstance(desc, str) and desc.strip(), f"SettingsInput.{prop_name} missing description"
 
-    assert tools["codex_diff"].meta["ui"] == {
-        "resourceUri": "ui://codex-worker/monitor.html",
-        "visibility": ["app"],
-    }
+    for app_tool in ("codex_diff", "codex_delete_jobs", "codex_cleanup"):
+        assert tools[app_tool].meta["ui"] == {
+            "resourceUri": "ui://codex-worker/monitor.html",
+            "visibility": ["app"],
+        }
 
 
 async def test_effort_values_and_persistent(isolated_manager, tmp_path):
@@ -314,6 +318,8 @@ async def test_stdio_missing_conversation_and_unmasked_tool_errors(tmp_path):
         _assert_missing_conversation(await session.call_tool("codex_steer", {"job_id": "missing", "instruction": "continue"}))
         _assert_missing_conversation(await session.call_tool("codex_history", {"job_id": "missing"}))
         _assert_missing_conversation(await session.call_tool("codex_diff", {"job_id": "missing"}))
+        _assert_missing_conversation(await session.call_tool("codex_delete_jobs", {"job_id": "missing"}))
+        _assert_missing_conversation(await session.call_tool("codex_cleanup", {"target": "cache"}))
         _assert_missing_conversation(await session.call_tool("codex_run", {"prompt": "hello", "cwd": str(tmp_path)}))
         _assert_missing_conversation(await session.call_tool("codex_review", {"cwd": str(tmp_path)}))
 
@@ -577,3 +583,105 @@ async def test_list_result_events_and_batch_cancel_tools(isolated_manager, tmp_p
     batch_cancel = await server.codex_cancel(ctx, job_ids=[done["id"], w2["id"]])
     assert [item["id"] for item in batch_cancel["cancelled"]] == [w2["id"]]
     assert [item["id"] for item in batch_cancel["already_terminal"]] == [done["id"]]
+
+
+async def test_codex_delete_jobs_and_codex_cleanup_tools(monkeypatch, tmp_path):
+    from importlib.metadata import version
+    from codex_worker import history
+    from codex_worker.store import StateStore
+
+    data_dir = tmp_path / "plugin_data"
+    data_dir.mkdir()
+    monkeypatch.setenv("PLUGIN_DATA", str(data_dir))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+
+    gates = {}
+
+    async def runner(job):
+        job.status = "running"
+        if job.prompt == "wait":
+            gates[job.id] = asyncio.Event()
+            await gates[job.id].wait()
+
+    store = StateStore(data_dir / "state.db")
+    mgr = Manager(runner, store=store)
+    monkeypatch.setattr(server, "manager", mgr)
+
+    ctx_a = make_ctx("chat-A")
+    ctx_b = make_ctx("chat-B")
+    try:
+        # Prepare stale cache artifacts alongside protected entries.
+        curr_runtime = f"runtime-{version('openai-codex')}-{sys.platform}"
+        for d in ("venv", curr_runtime, "runtime-0.0.1-old", "install-leftover", "check"):
+            (data_dir / d).mkdir()
+            (data_dir / d / "marker").write_text("x", encoding="utf-8")
+        (data_dir / "state.lock").write_text("", encoding="utf-8")
+        (data_dir / "state.db.corrupt-123").write_text("bad", encoding="utf-8")
+
+        server.catalog._models = [{"model": "gpt-test"}]
+        server.catalog._loaded = True
+        history._cursors["k" * 32] = (("chat-A", "j1", None, None), history._Body("abc", 0), 10)
+        history._cursor_bytes = 10
+
+        await server.codex_settings(ctx_a, server.SettingsInput(concurrency=3))
+        await server.codex_settings(ctx_b, server.SettingsInput(concurrency=4))
+
+        a1 = await server.codex_run(ctx_a, prompt="done1", cwd=str(tmp_path), wait_sec=1)
+        a2 = await server.codex_run(ctx_a, prompt="done2", cwd=str(tmp_path), wait_sec=1)
+        b1 = await server.codex_run(ctx_b, prompt="done3", cwd=str(tmp_path), wait_sec=1)
+        active = await server.codex_run(ctx_a, prompt="wait", cwd=str(tmp_path))
+        await asyncio.sleep(0)
+
+        # Validation: mutually exclusive arguments.
+        assert (await server.codex_delete_jobs(ctx_a)).is_error is True
+        assert (await server.codex_delete_jobs(ctx_a, job_id=a1["id"], clear_finished=True)).is_error is True
+        assert (await server.codex_delete_jobs(ctx_a, job_id=active["id"])).is_error is True
+
+        # Single delete + idempotency.
+        del_one = await server.codex_delete_jobs(ctx_a, job_id=a1["id"])
+        assert del_one.is_error is False
+        assert del_one.structured_content["deleted_count"] == 1
+        del_again = await server.codex_delete_jobs(ctx_a, job_id=a1["id"])
+        assert del_again.is_error is False
+        assert del_again.structured_content["already_absent"] is True
+
+        # Cache cleanup preserves protected directories, jobs, and chat settings.
+        cache_res = await server.codex_cleanup(ctx_a, target="cache")
+        assert cache_res.is_error is False
+        assert cache_res.structured_content["removed_files"] == 4
+        assert cache_res.structured_content["cleared_cursors"] == 1
+        assert cache_res.structured_content["cleared_models"] == 1
+        assert (data_dir / "venv" / "marker").is_file()
+        assert (data_dir / curr_runtime / "marker").is_file()
+        assert (data_dir / "state.lock").is_file()
+        assert (data_dir / "state.db").is_file()
+        assert not (data_dir / "runtime-0.0.1-old").exists()
+        assert not (data_dir / "install-leftover").exists()
+        assert not (data_dir / "check").exists()
+        assert not (data_dir / "state.db.corrupt-123").exists()
+        assert len(mgr.list("chat-A")["jobs"]) == 2
+        assert len(mgr.list("chat-B")["jobs"]) == 1
+
+        # Clear finished in chat-A only.
+        clear_a = await server.codex_delete_jobs(ctx_a, clear_finished=True)
+        assert clear_a.is_error is False
+        assert clear_a.structured_content["deleted_ids"] == [a2["id"]]
+        assert [j["id"] for j in mgr.list("chat-A")["jobs"]] == [active["id"]]
+        assert [j["id"] for j in mgr.list("chat-B")["jobs"]] == [b1["id"]]
+
+        # Cross-chat history cleanup removes chat-B finished job while keeping active & settings.
+        hist_res = await server.codex_cleanup(ctx_a, target="history")
+        assert hist_res.is_error is False
+        assert hist_res.structured_content["deleted_count"] == 1
+        assert hist_res.structured_content["remaining_active_jobs"] == 1
+        assert [j["id"] for j in mgr.list("chat-A")["jobs"]] == [active["id"]]
+        assert mgr.list("chat-B")["jobs"] == []
+        assert mgr.settings("chat-A")["concurrency"] == 3
+        assert mgr.settings("chat-B")["concurrency"] == 4
+
+        gates[active["id"]].set()
+        await server.codex_result(ctx_a, job_id=active["id"], wait_sec=1)
+    finally:
+        server.catalog.clear_cache()
+        history.clear_cursors()
+        await mgr.shutdown()

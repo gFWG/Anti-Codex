@@ -1,6 +1,6 @@
 import { App, applyDocumentTheme, applyHostStyleVariables, applyHostFonts } from "@modelcontextprotocol/ext-apps";
 import { PanelConnection } from "./connection.mjs";
-import { MAX_AUTO_EXPAND_CHARS, classifyCommand, fitFileAndDir, selectTimelineEvents, summarizeFileChanges } from "./view-helpers.mjs";
+import { MAX_AUTO_EXPAND_CHARS, classifyCommand, fitFileAndDir, selectTimelineEvents, sortJobsForDisplay, summarizeFileChanges } from "./view-helpers.mjs";
 
 const app = new App({ name: "Codex Worker", version: "1.0.0" }, {}, { autoResize: false });
 const $ = id => document.getElementById(id);
@@ -21,6 +21,11 @@ let settingsLoaded = false;
 let settingsDirty = false;
 let settingsOperation = null;
 let models = [];
+let activeConfirm = null;
+let clearingChat = false;
+let maintenanceBusy = null;
+let cacheStateText = "";
+let historyClearStateText = "";
 
 function applyHostContext(context) {
   if (context?.theme) applyDocumentTheme(context.theme);
@@ -98,11 +103,12 @@ function createCard(job) {
   const detail = pick(".detail");
   const expand = pick(".expand");
   const cancel = pick(".cancel");
+  const deleteControls = pick(".delete-controls");
   const detailButtons = article.querySelectorAll("[data-detail]");
   const card = {
-    article, title, detail, cancel, detailButtons, job,
+    article, title, detail, expand, cancel, deleteControls, detailButtons, job,
     status: pick(".status"), duration: pick(".duration"), divider: pick(".duration-divider"),
-    tab: "activity", data: null, error: "", pending: false, terminal: false, dirty: false, cancelling: false,
+    tab: "activity", data: null, error: "", pending: false, terminal: false, dirty: false, cancelling: false, deleting: false,
     expandedCommands: new Set(),
     history: {
       jobId: job.id,
@@ -151,8 +157,10 @@ function createCard(job) {
     if (!connection.online || card.cancelling) return;
     const epoch = connection.epoch;
     card.cancelling = true;
+    if (activeConfirm === card.job.id) activeConfirm = null;
     notice("action-notice");
     updateCard(card, card.job);
+    renderTasksBar();
     revision++;
     try {
       const summary = await call("codex_cancel", { job_id: card.job.id }, true);
@@ -167,6 +175,7 @@ function createCard(job) {
       card.cancelling = false;
       revision++;
       updateCard(card, card.job);
+      renderTasksBar();
       connection.refresh();
     }
   };
@@ -176,6 +185,126 @@ function createCard(job) {
 function showDetail(card, tab) {
   card.tab = tab;
   selectPanel(card.detailButtons, Array.from(card.detailButtons).find(button => button.dataset.detail === tab));
+}
+
+function removeCardElement(card) {
+  card.history.changesBox?.resizeObserver?.disconnect();
+  card.article.remove();
+  cards.delete(card.job.id);
+}
+
+function syncAllControls() {
+  for (const card of cards.values()) updateCard(card, card.job);
+  renderTasksBar();
+  renderMaintenance();
+}
+
+async function deleteSingleJob(card) {
+  if (!connection.online || card.deleting) return;
+  const epoch = connection.epoch;
+  const hadFocus = card.article.contains(document.activeElement);
+  const nextSibling = card.article.nextElementSibling;
+  const prevSibling = card.article.previousElementSibling;
+  activeConfirm = null;
+  card.deleting = true;
+  notice("action-notice");
+  syncAllControls();
+  revision++;
+  try {
+    await call("codex_delete_jobs", { job_id: card.job.id }, true);
+    if (epoch !== connection.epoch) return;
+    removeCardElement(card);
+    if (!cards.size) {
+      const list = $("jobs");
+      if (!list.querySelector(".empty")) list.append(node("p", "empty", "还没有任务。通过 Agent 提交任务后，这里会显示进度。"));
+    }
+    renderTasksBar();
+    if (hadFocus) {
+      const fallback = nextSibling?.querySelector(".expand")
+        ?? prevSibling?.querySelector(".expand")
+        ?? $("tasks-bar-actions")?.querySelector("button")
+        ?? document.querySelector("#view-nav button");
+      fallback?.focus();
+    }
+  } catch (error) {
+    if (epoch === connection.epoch) {
+      notice("action-notice", "删除失败。" + (error.message || String(error)), true);
+    }
+  } finally {
+    if (epoch !== connection.epoch) return;
+    card.deleting = false;
+    revision++;
+    syncAllControls();
+    connection.refresh();
+  }
+}
+
+async function clearChatFinished() {
+  if (!connection.online || clearingChat) return;
+  const epoch = connection.epoch;
+  activeConfirm = null;
+  clearingChat = true;
+  notice("action-notice");
+  syncAllControls();
+  revision++;
+  try {
+    await call("codex_delete_jobs", { clear_finished: true }, true);
+    if (epoch !== connection.epoch) return;
+    for (const card of Array.from(cards.values())) {
+      if (!activeStatuses.has(card.job.status)) removeCardElement(card);
+    }
+    if (!cards.size) {
+      const list = $("jobs");
+      if (!list.querySelector(".empty")) list.append(node("p", "empty", "还没有任务。通过 Agent 提交任务后，这里会显示进度。"));
+    }
+    renderTasksBar();
+  } catch (error) {
+    if (epoch === connection.epoch) {
+      notice("action-notice", "清理失败。" + (error.message || String(error)), true);
+    }
+  } finally {
+    if (epoch !== connection.epoch) return;
+    clearingChat = false;
+    revision++;
+    syncAllControls();
+    connection.refresh();
+  }
+}
+
+function renderCardDeleteControls(card, status) {
+  const host = card.deleteControls;
+  const active = activeStatuses.has(status);
+  host.hidden = active;
+  if (active) {
+    host.replaceChildren();
+    return;
+  }
+  const disabled = !connection.online || card.deleting || clearingChat;
+  const confirming = activeConfirm === card.job.id;
+  const key = `${confirming ? "confirm" : "idle"}:${disabled}`;
+  if (host.dataset.state === key) return;
+  host.dataset.state = key;
+  host.replaceChildren();
+  if (confirming) {
+    const cancelBtn = createIconButton("close", "取消", "", () => {
+      activeConfirm = null;
+      syncAllControls();
+    });
+    const confirmBtn = createIconButton("check", "确认删除记录", "icon-btn-danger", () => {
+      void deleteSingleJob(card);
+    });
+    cancelBtn.disabled = disabled;
+    confirmBtn.disabled = disabled;
+    host.append(cancelBtn, confirmBtn);
+  } else {
+    const deleteBtn = createIconButton("trash", "删除记录", "", () => {
+      activeConfirm = card.job.id;
+      notice("action-notice");
+      syncAllControls();
+    });
+    deleteBtn.disabled = disabled;
+    host.append(deleteBtn);
+  }
 }
 
 function updateCard(card, job) {
@@ -190,12 +319,64 @@ function updateCard(card, job) {
     ? (activeStatuses.has(status) ? "已运行 " : "耗时 ") + duration : "";
   card.duration.hidden = !card.duration.textContent;
   card.divider.hidden = card.duration.hidden;
+  const isEphemeral = Boolean(current.ephemeral);
+  card.article.dataset.ephemeral = isEphemeral ? "true" : "false";
+  if (isEphemeral) card.article.setAttribute("aria-description", "临时会话");
+  else card.article.removeAttribute("aria-description");
   card.cancel.hidden = !activeStatuses.has(status);
   card.cancel.disabled = !connection.online || status === "cancelling";
+  renderCardDeleteControls(card, status);
   const message = activeStatuses.has(status) ? healthLabels[current.health] : "";
   const healthNote = card.article.querySelector(".health");
   healthNote.textContent = message || "";
   healthNote.hidden = !message;
+}
+
+function renderTasksBar() {
+  const bar = $("tasks-bar");
+  const summary = $("tasks-summary");
+  const actions = $("tasks-bar-actions");
+  if (!bar || !summary || !actions) return;
+  let finishedCount = 0;
+  for (const card of cards.values()) {
+    const status = card.cancelling && activeStatuses.has(card.job.status) ? "cancelling" : card.job.status;
+    if (!activeStatuses.has(status)) finishedCount++;
+  }
+  if (!finishedCount) {
+    bar.hidden = true;
+    actions.replaceChildren();
+    actions.dataset.state = "";
+    if (activeConfirm === "clear-chat") activeConfirm = null;
+    return;
+  }
+  bar.hidden = false;
+  const confirming = activeConfirm === "clear-chat";
+  const disabled = !connection.online || clearingChat;
+  summary.textContent = confirming ? `清理 ${finishedCount} 条已结束？` : `已结束 ${finishedCount}`;
+  const key = `${confirming ? "confirm" : "idle"}:${disabled}`;
+  if (actions.dataset.state === key) return;
+  actions.dataset.state = key;
+  actions.replaceChildren();
+  if (confirming) {
+    const cancelBtn = createIconButton("close", "取消", "", () => {
+      activeConfirm = null;
+      syncAllControls();
+    });
+    const confirmBtn = createIconButton("check", "确认清理本聊天已结束任务", "icon-btn-danger", () => {
+      void clearChatFinished();
+    });
+    cancelBtn.disabled = disabled;
+    confirmBtn.disabled = disabled;
+    actions.append(cancelBtn, confirmBtn);
+  } else {
+    const clearBtn = createIconButton("sweep", "清理本聊天已结束任务", "icon-btn-outline", () => {
+      activeConfirm = "clear-chat";
+      notice("action-notice");
+      syncAllControls();
+    });
+    clearBtn.disabled = disabled;
+    actions.append(clearBtn);
+  }
 }
 
 function renderActivity(card, section, job) {
@@ -210,7 +391,9 @@ function renderActivity(card, section, job) {
       return;
     }
     const emptyText = job.restored
-      ? "此任务记录恢复自重启前，详细活动未保留；可在「历史」页查看 Codex 原生会话。"
+      ? (job.ephemeral
+        ? "临时会话在重启时中断，无历史可恢复。"
+        : "此任务记录恢复自重启前，详细活动未保留；可在「历史」页查看 Codex 原生会话。")
       : "暂无活动。";
     section.append(node("p", "notice", emptyText));
     return;
@@ -274,6 +457,43 @@ function svgNode(tag, attrs = {}) {
   const el = document.createElementNS(SVG_NS, tag);
   for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
   return el;
+}
+
+const ICON_PATHS = {
+  trash: [
+    ["path", { d: "M3 6h18" }],
+    ["path", { d: "M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2" }],
+    ["path", { d: "M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" }],
+    ["path", { d: "M10 11v6M14 11v6" }]
+  ],
+  sweep: [
+    ["path", { d: "M3 6h18" }],
+    ["path", { d: "M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" }],
+    ["path", { d: "M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2" }],
+    ["path", { d: "M9.5 12.5 14.5 17.5M14.5 12.5 9.5 17.5" }]
+  ],
+  check: [["path", { d: "M20 6 9 17l-5-5" }]],
+  close: [["path", { d: "M18 6 6 18M6 6l12 12" }]]
+};
+
+function createIconButton(iconKey, label, extraClass, onClick) {
+  const btn = node("button", "icon-btn" + (extraClass ? " " + extraClass : ""));
+  btn.type = "button";
+  btn.title = label;
+  btn.setAttribute("aria-label", label);
+  const svg = svgNode("svg", {
+    viewBox: "0 0 24 24",
+    fill: "none",
+    stroke: "currentColor",
+    "stroke-width": iconKey === "check" || iconKey === "close" ? 2 : 1.8,
+    "stroke-linecap": "round",
+    "stroke-linejoin": "round",
+    "aria-hidden": "true"
+  });
+  for (const [tag, attrs] of ICON_PATHS[iconKey] ?? []) svg.append(svgNode(tag, attrs));
+  btn.append(svg);
+  btn.onclick = onClick;
+  return btn;
 }
 
 function createFileIcon(relPath, tone) {
@@ -851,7 +1071,6 @@ function runInfo(section, job, showUsage, active = false) {
   const info = node("dl", "run-info detail-section");
   const rows = [
     ["任务类型", job.job_kind === "review" ? "原生代码审查" : null],
-    ["会话模式", job.ephemeral ? "临时会话（不持久化）" : null],
     ["模型", job.model ?? "跟随 Codex 配置"], ["推理强度", job.effort ?? "自动"],
     ["服务档位", job.service_tier],
     ["工作目录", job.cwd, true], ["沙箱", job.sandbox, true],
@@ -923,26 +1142,44 @@ function renderTasks(data) {
   const list = $("jobs");
   const seen = new Set();
   list.querySelector(".empty")?.remove();
+
+  const rawById = new Map();
+  const sortable = [];
   for (const job of data.jobs) {
     if (!job?.id) continue;
     seen.add(job.id);
+    rawById.set(job.id, job);
+    const existing = cards.get(job.id);
+    sortable.push(
+      existing?.cancelling && activeStatuses.has(job.status)
+        ? { ...job, status: "cancelling" }
+        : job
+    );
+  }
+  const orderedJobs = sortJobsForDisplay(sortable);
+  if (activeConfirm && !["clear-chat", "clear-cache", "clear-history"].includes(activeConfirm)) {
+    const confirmedRaw = rawById.get(activeConfirm);
+    if (!confirmedRaw || activeStatuses.has(confirmedRaw.status)) activeConfirm = null;
+  }
+
+  for (const [id, card] of cards) {
+    if (!seen.has(id)) removeCardElement(card);
+  }
+  const orderedArticles = [];
+  for (const item of orderedJobs) {
+    const job = rawById.get(item.id);
     let card = cards.get(job.id);
     if (!card) {
       card = createCard(job);
       cards.set(job.id, card);
-      list.append(card.article);
     }
     updateCard(card, job);
+    orderedArticles.push(card.article);
     if (!card.detail.hidden) renderDetail(card);
   }
-  for (const [id, card] of cards) {
-    if (!seen.has(id)) {
-      card.history.changesBox?.resizeObserver?.disconnect();
-      card.article.remove();
-      cards.delete(id);
-    }
-  }
+  keepOrder(list, orderedArticles);
   if (!cards.size) list.append(node("p", "empty", "还没有任务。通过 Agent 提交任务后，这里会显示进度。"));
+  renderTasksBar();
   notice("task-notice");
 }
 
@@ -972,6 +1209,7 @@ const connection = new PanelConnection(app, {
       if (error || waiting) {
         if (error && card.cancelling) notice("action-notice", "取消结果未确认，恢复后请核对任务状态。", true);
         card.cancelling = false;
+        card.deleting = false;
         card.pending = false;
         if (card.history.request) card.history.version = null;
         card.history.request = null;
@@ -979,6 +1217,13 @@ const connection = new PanelConnection(app, {
       updateCard(card, card.job);
       if (card.opened && !card.detail.hidden && card.tab === "history") renderDetail(card);
     }
+    if (error || waiting) {
+      activeConfirm = null;
+      clearingChat = false;
+      maintenanceBusy = null;
+    }
+    renderTasksBar();
+    renderMaintenance();
     if (error && settingsOperation === "save") notice("settings-notice", "保存结果未确认，当前保留填写的设置。", true);
     setSettingsOperation(error || waiting ? null : settingsOperation);
   },
@@ -1166,12 +1411,131 @@ $("settings-form").onkeydown = event => {
   void saveSettings();
 };
 
+async function runMaintenanceCleanup(target) {
+  if (!connection.online || maintenanceBusy) return;
+  const epoch = connection.epoch;
+  const isHistory = target === "history";
+  activeConfirm = null;
+  maintenanceBusy = target;
+  notice("maintenance-notice");
+  if (isHistory) {
+    historyClearStateText = "";
+    revision++;
+  } else {
+    cacheStateText = "";
+  }
+  renderMaintenance();
+  try {
+    await call("codex_cleanup", { target }, true);
+    if (epoch !== connection.epoch) return;
+    if (isHistory) {
+      historyClearStateText = "已清理";
+      for (const card of Array.from(cards.values())) {
+        if (!activeStatuses.has(card.job.status)) removeCardElement(card);
+      }
+      if (!cards.size) {
+        const list = $("jobs");
+        if (!list.querySelector(".empty")) list.append(node("p", "empty", "还没有任务。通过 Agent 提交任务后，这里会显示进度。"));
+      }
+      renderTasksBar();
+    } else {
+      models = [];
+      cacheStateText = "已清理";
+    }
+  } catch (error) {
+    if (epoch === connection.epoch) {
+      notice("maintenance-notice", "清理失败。" + (error.message || String(error)), true);
+    }
+  } finally {
+    if (epoch !== connection.epoch) return;
+    maintenanceBusy = null;
+    if (isHistory) {
+      revision++;
+      connection.refresh();
+    }
+    renderMaintenance();
+  }
+}
+
+function renderMaintenance() {
+  const cacheState = $("cache-state");
+  const cacheActions = $("cache-actions");
+  const historyState = $("history-clear-state");
+  const historyActions = $("history-clear-actions");
+  if (!cacheState || !cacheActions || !historyState || !historyActions) return;
+
+  const disabled = !connection.online || !!maintenanceBusy;
+
+  const cacheConfirming = activeConfirm === "clear-cache";
+  cacheState.textContent = cacheConfirming ? "清空本地缓存？" : cacheStateText;
+  const cacheKey = `${cacheConfirming ? "confirm" : "idle"}:${disabled}`;
+  if (cacheActions.dataset.state !== cacheKey) {
+    cacheActions.dataset.state = cacheKey;
+    cacheActions.replaceChildren();
+    if (cacheConfirming) {
+      const cancelBtn = createIconButton("close", "取消", "", () => {
+        activeConfirm = null;
+        renderMaintenance();
+      });
+      const confirmBtn = createIconButton("check", "确认清理本地缓存", "icon-btn-danger", () => {
+        void runMaintenanceCleanup("cache");
+      });
+      cancelBtn.disabled = disabled;
+      confirmBtn.disabled = disabled;
+      cacheActions.append(cancelBtn, confirmBtn);
+    } else {
+      const cleanBtn = createIconButton("trash", "清理本地缓存", "icon-btn-outline", () => {
+        cacheStateText = "";
+        notice("maintenance-notice");
+        activeConfirm = "clear-cache";
+        renderMaintenance();
+      });
+      cleanBtn.disabled = disabled;
+      cacheActions.append(cleanBtn);
+    }
+  }
+
+  const historyConfirming = activeConfirm === "clear-history";
+  historyState.textContent = historyConfirming ? "清空全部聊天历史？" : historyClearStateText;
+  const historyKey = `${historyConfirming ? "confirm" : "idle"}:${disabled}`;
+  if (historyActions.dataset.state !== historyKey) {
+    historyActions.dataset.state = historyKey;
+    historyActions.replaceChildren();
+    if (historyConfirming) {
+      const cancelBtn = createIconButton("close", "取消", "", () => {
+        activeConfirm = null;
+        renderMaintenance();
+      });
+      const confirmBtn = createIconButton("check", "确认清理全部历史记录", "icon-btn-danger", () => {
+        void runMaintenanceCleanup("history");
+      });
+      cancelBtn.disabled = disabled;
+      confirmBtn.disabled = disabled;
+      historyActions.append(cancelBtn, confirmBtn);
+    } else {
+      const cleanBtn = createIconButton("sweep", "清理全部历史记录", "icon-btn-outline", () => {
+        historyClearStateText = "";
+        notice("maintenance-notice");
+        activeConfirm = "clear-history";
+        renderMaintenance();
+      });
+      cleanBtn.disabled = disabled;
+      historyActions.append(cleanBtn);
+    }
+  }
+}
+
 const viewButtons = document.querySelectorAll("#view-nav button");
 for (const button of viewButtons) {
   button.onclick = () => {
     if (view === button.dataset.view) return;
     view = button.dataset.view;
+    activeConfirm = null;
+    cacheStateText = "";
+    historyClearStateText = "";
+    notice("maintenance-notice");
     selectPanel(viewButtons, button);
+    syncAllControls();
     if (view === "settings") {
       if (connection.waiting) connection.refresh();
       else {

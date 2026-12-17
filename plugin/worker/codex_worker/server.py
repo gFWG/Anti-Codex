@@ -16,9 +16,10 @@ from openai_codex.errors import CodexError
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic.json_schema import SkipJsonSchema
 
+from . import runtime
 from .backend import run_job
 from .catalog import ModelCatalog
-from .history import HistoryCursorExpired, read_history
+from .history import HistoryCursorExpired, clear_cursors, read_history
 from .jobs import (
     DEFAULT_SETTINGS,
     MAX_CHAT_JOBS,
@@ -53,6 +54,7 @@ REVIEW_READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, ide
 IDEMPOTENT_WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 NON_IDEMPOTENT_WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
 EXEC_WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
+DESTRUCTIVE_IDEMPOTENT_WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
 
 
 def _drop_default(schema: dict) -> None:
@@ -266,6 +268,65 @@ async def codex_diff(
             "path": path,
         },
     )
+
+
+@apps.tool(resource_uri=uri, visibility=["app"], annotations=DESTRUCTIVE_IDEMPOTENT_WRITE)
+async def codex_delete_jobs(
+    ctx: Context,
+    job_id: Annotated[str, Field(min_length=1, max_length=64)] | None = None,
+    clear_finished: bool = False,
+) -> CallToolResult:
+    """Delete one finished job record or clear all finished jobs in this conversation."""
+    chat = optional_chat_id(ctx)
+    if chat is None:
+        return missing_conversation_result()
+    if (job_id is not None) == clear_finished:
+        return CallToolResult(
+            content=[TextContent(type="text", text="Specify either job_id or clear_finished=true.")],
+            is_error=True,
+        )
+    try:
+        if clear_finished:
+            data = manager.clear_finished(chat)
+            summary = f"Cleared {data['deleted_count']} finished job(s) in this conversation."
+        else:
+            data = manager.delete_job(chat, job_id)
+            summary = (
+                f"Deleted job {data['deleted_id']}."
+                if data["deleted_count"]
+                else f"Job {data['deleted_id']} was already absent."
+            )
+    except ValueError as exc:
+        return CallToolResult(content=[TextContent(type="text", text=str(exc))], is_error=True)
+    return CallToolResult(content=[TextContent(type="text", text=summary)], structured_content=data)
+
+
+@apps.tool(resource_uri=uri, visibility=["app"], annotations=DESTRUCTIVE_IDEMPOTENT_WRITE)
+async def codex_cleanup(
+    ctx: Context,
+    target: Literal["cache", "history"],
+) -> CallToolResult:
+    """Clean plugin local cache/stale runtimes or clear all finished job history across chats."""
+    if optional_chat_id(ctx) is None:
+        return missing_conversation_result()
+    if target == "cache":
+        cleared_cursors = clear_cursors()
+        cleared_models = catalog.clear_cache()
+        disk = runtime.clear_local_cache()
+        manager.compact_store()
+        data = {
+            "target": "cache",
+            "cleared_cursors": cleared_cursors,
+            "cleared_models": cleared_models,
+            "removed_files": disk["removed_files"],
+            "freed_bytes": disk["freed_bytes"],
+        }
+        summary = f"Cleaned local cache ({disk['removed_files']} file(s), {disk['freed_bytes']} bytes freed)."
+        return CallToolResult(content=[TextContent(type="text", text=summary)], structured_content=data)
+    res = manager.clear_all_finished()
+    data = {"target": "history", **res}
+    summary = f"Cleared {res['deleted_count']} finished job record(s) across chats."
+    return CallToolResult(content=[TextContent(type="text", text=summary)], structured_content=data)
 
 
 mcp = MCPServer("Codex Worker", lifespan=lifespan, extensions=[apps])
