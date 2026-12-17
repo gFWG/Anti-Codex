@@ -590,7 +590,7 @@ function renderMessage(message) {
     else message.content.data = text;
   }
   message.toggle.hidden = !collapsible;
-  message.toggle.textContent = message.expanded ? "收起全文" : "展开全文";
+  message.toggleLabel.textContent = message.expanded ? "收起全文" : "展开全文";
   message.toggle.setAttribute("aria-expanded", String(message.expanded));
   message.status.textContent = message.expanded
     ? message.error || (message.request ? "正在读取全文…" : message.pausedNotice || "")
@@ -598,6 +598,7 @@ function renderMessage(message) {
   message.status.classList.toggle("error", !!message.error);
   message.retry.hidden = !message.expanded || !message.cursor || !!message.request;
   message.retry.textContent = message.reloadRequired ? "重新读取历史" : "继续读取全文";
+  message.footer.hidden = message.toggle.hidden && message.retry.hidden;
 }
 
 function createMessage(card, role) {
@@ -611,12 +612,26 @@ function createMessage(card, role) {
   body.append(content);
   const status = node("p", "message-state settings-message");
   status.setAttribute("role", "status");
+  const footer = node("div", "message-footer");
   const retry = node("button", "history-control", "继续读取全文");
   const toggle = node("button", "history-control message-toggle");
+  const toggleLabel = node("span", "message-toggle-label", "展开全文");
+  const toggleIcon = svgNode("svg", {
+    viewBox: "0 0 24 24",
+    fill: "none",
+    stroke: "currentColor",
+    "stroke-width": 1.8,
+    "stroke-linecap": "round",
+    "stroke-linejoin": "round",
+    "aria-hidden": "true"
+  });
+  toggleIcon.append(svgNode("path", { d: "m6 9 6 6 6-6" }));
+  toggle.append(toggleLabel, toggleIcon);
   retry.type = toggle.type = "button";
   toggle.setAttribute("aria-controls", body.id);
-  element.append(body, status, retry, toggle);
-  const message = { element, content, toggle, retry, status, role, expanded: false, request: null, pausedNotice: "" };
+  footer.append(retry, toggle);
+  element.append(body, status, footer);
+  const message = { element, content, footer, toggle, toggleLabel, retry, status, role, expanded: false, request: null, pausedNotice: "" };
   toggle.onclick = () => {
     message.expanded = !message.expanded;
     renderMessage(message);
