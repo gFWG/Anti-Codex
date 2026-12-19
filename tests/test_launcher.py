@@ -10,23 +10,106 @@ import launch as launcher
 
 class Launcher(unittest.TestCase):
     def test_main_uses_plugin_data_and_locked_worker_environment(self):
+        from types import SimpleNamespace
+
         root = Path("test-plugin").resolve()
         data = Path("test-data").resolve()
-        with patch.dict(launcher.os.environ, {"PLUGIN_ROOT": str(root), "PLUGIN_DATA": str(data)}), \
-             patch.object(Path, "mkdir"), \
-             patch.object(launcher.shutil, "which", return_value="uv"), \
-             patch.object(launcher.subprocess, "run") as sync, \
-             patch.object(launcher.subprocess, "call", return_value=0) as server, \
-             patch.object(launcher, "probe_compatible_cli", return_value=(None, "")):
-            self.assertEqual(launcher.main(), 0)
-        args = sync.call_args.args[0]
-        self.assertEqual(args[:4], ["uv", "sync", "--locked", "--project"])
-        self.assertIn("--no-install-package", args)
-        self.assertEqual(sync.call_args.kwargs["env"]["PLUGIN_DATA"], str(data))
-        self.assertEqual(sync.call_args.kwargs["env"]["UV_PROJECT_ENVIRONMENT"], str(data / "venv"))
-        self.assertEqual(server.call_args.args[0][-2:], ["-m", "codex_worker.server"])
-        self.assertEqual(server.call_args.kwargs["env"]["CODEX_WORKER_CLI"], "")
-        self.assertEqual(server.call_args.kwargs["env"]["CODEX_WORKER_SESSION_SOURCE"], "")
+        real_os = launcher.os
+        for fake_os_name in ("nt", "posix"):
+            with self.subTest(os_name=fake_os_name):
+                proxy_os = SimpleNamespace(
+                    name=fake_os_name,
+                    environ={"PLUGIN_ROOT": str(root), "PLUGIN_DATA": str(data)},
+                    pathsep=real_os.pathsep,
+                    access=real_os.access,
+                    execve=lambda *a, **kw: None,
+                )
+                with patch.object(launcher, "os", proxy_os), \
+                     patch.object(Path, "mkdir"), \
+                     patch.object(launcher.shutil, "which", return_value="/opt/homebrew/bin/uv"), \
+                     patch.object(launcher.subprocess, "run") as sync, \
+                     patch.object(launcher.subprocess, "call", return_value=0) as server_call, \
+                     patch.object(proxy_os, "execve") as server_exec, \
+                     patch.object(launcher, "probe_compatible_cli", return_value=(None, "")):
+                    if fake_os_name == "nt":
+                        self.assertEqual(launcher.main(), 0)
+                        launch_argv = server_call.call_args.args[0]
+                        launch_env = server_call.call_args.kwargs["env"]
+                        server_exec.assert_not_called()
+                        expected_python = data / "venv" / "Scripts/python.exe"
+                    else:
+                        self.assertIsNone(launcher.main())
+                        launch_argv = server_exec.call_args.args[1]
+                        launch_env = server_exec.call_args.args[2]
+                        server_call.assert_not_called()
+                        expected_python = data / "venv" / "bin/python"
+                args = sync.call_args.args[0]
+                self.assertEqual(args[:4], ["/opt/homebrew/bin/uv", "sync", "--locked", "--project"])
+                self.assertIn("--no-install-package", args)
+                self.assertEqual(sync.call_args.kwargs["env"]["PLUGIN_DATA"], str(data))
+                self.assertEqual(sync.call_args.kwargs["env"]["UV_PROJECT_ENVIRONMENT"], str(data / "venv"))
+                self.assertEqual(sync.call_args.kwargs["env"]["CODEX_WORKER_UV"], "/opt/homebrew/bin/uv")
+                self.assertEqual(launch_argv, [str(expected_python), "-I", "-m", "codex_worker.server"])
+                self.assertEqual(launch_env["CODEX_WORKER_CLI"], "")
+                self.assertEqual(launch_env["CODEX_WORKER_SESSION_SOURCE"], "")
+                self.assertEqual(launch_env["CODEX_WORKER_UV"], "/opt/homebrew/bin/uv")
+
+    def test_augmented_path_on_darwin_appends_without_overriding(self):
+        fake_home = Path("/Users/tester")
+        existing = "/custom/bin:/opt/homebrew/bin:/usr/bin"
+        with patch.object(launcher.sys, "platform", "darwin"), \
+             patch.object(launcher.os, "pathsep", ":"), \
+             patch.object(Path, "home", return_value=fake_home):
+            parts = launcher._augmented_path(existing).split(":")
+        self.assertEqual(parts[:3], ["/custom/bin", "/opt/homebrew/bin", "/usr/bin"])
+        self.assertEqual(parts.count("/opt/homebrew/bin"), 1)
+        for expected in ("/usr/local/bin", str(fake_home / ".local/bin"), str(fake_home / ".cargo/bin")):
+            self.assertIn(expected, parts)
+
+    def test_local_candidates_darwin_discovers_codex_app_and_deduplicates_symlinks(self):
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            app_bin = base / "Codex.app/Contents/Resources/codex"
+            app_bin.parent.mkdir(parents=True)
+            app_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            app_bin.chmod(0o755)
+            link_bin = base / "codex-link"
+            link_bin.symlink_to(app_bin)
+
+            user_app = base / "home/Applications/Codex.app/Contents/Resources/codex"
+            user_app.parent.mkdir(parents=True)
+            user_app.write_text("#!/bin/sh\n", encoding="utf-8")
+            user_app.chmod(0o755)
+
+            real_is_file = Path.is_file
+            real_access = launcher.os.access
+
+            def fake_is_file(self):
+                if self == Path("/Applications/Codex.app/Contents/Resources/codex"):
+                    return real_is_file(app_bin)
+                return real_is_file(self)
+
+            def fake_access(path, mode):
+                if Path(path) == Path("/Applications/Codex.app/Contents/Resources/codex"):
+                    return real_access(app_bin, mode)
+                return real_access(path, mode)
+
+            def fake_dedup(path):
+                if Path(path) == Path("/Applications/Codex.app/Contents/Resources/codex"):
+                    return app_bin.resolve()
+                return Path(path).resolve()
+
+            with patch.object(launcher.os, "name", "posix"), \
+                 patch.object(launcher.sys, "platform", "darwin"), \
+                 patch.object(launcher.shutil, "which", return_value=str(link_bin)), \
+                 patch.object(Path, "home", return_value=base / "home"), \
+                 patch.object(Path, "is_file", fake_is_file), \
+                 patch.object(launcher.os, "access", side_effect=fake_access), \
+                 patch.object(launcher, "_dedup_key", side_effect=fake_dedup):
+                found = list(launcher.local_candidates(search_path="/custom/bin"))
+            self.assertEqual(found, [str(link_bin), str(user_app)])
 
     def test_try_desktop_before_downloading(self):
         for version, handshake in [("0.140.0", 0), ("0.175.0", 1)]:

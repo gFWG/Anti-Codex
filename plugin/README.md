@@ -2,18 +2,32 @@
 
 在 Antigravity App 聊天里把工作交给本机 Codex，提交后即可继续使用当前聊天。每个聊天有独立队列，默认同时运行 2 个任务。打开 **Codex Worker** 侧栏可查看任务活动、会话历史、文件变更和运行信息，支持按状态分类排序（运行中、已完成、失败）、取消或删除任务记录，以及一键清理本聊天已结束任务。
 
-## 安装到 Windows
+## 安装到 Windows / macOS (Apple Silicon)
 
-先用运行 Antigravity App 的 Windows 账户登录 Codex，并确认 App 可以从 PATH 运行 `uv`。首次启动由 uv 准备 Python 3.12 和锁定依赖，侧栏已随包提供。
+先用运行 Antigravity App 的系统账户登录 Codex，并确认 App 可以访问 `uv`（macOS 启动器还会补充检索 `/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin`、`~/.cargo/bin`）。首次启动由 uv 准备 Python 3.12 和锁定依赖，侧栏已随包提供。macOS 目前仅面向 Apple Silicon（`arm64`）。
 
 将发布包解压到临时目录，然后用 Antigravity CLI 安装其中包含 `plugin.json` 的目录。例如，在解压目录中运行：
+
+Windows (PowerShell)：
 
 ```powershell
 agy plugin install .\codex-worker
 agy plugin list
 ```
 
-仅使用桌面 App 时，也可以将解压出的整个 `codex-worker` 目录放入 `%USERPROFILE%\.gemini\config\plugins\`。手动升级时，先等运行中的任务完成，再关闭 App 并用新版目录整体替换旧目录。重新打开 App，在 Customizations → Installed 中找到 **Codex Worker**。[官方安装说明](https://antigravity.google/docs/plugins/#manual-plugin-installation)
+macOS (zsh / bash)：
+
+```bash
+agy plugin install ./codex-worker
+agy plugin list
+```
+
+仅使用桌面 App 时，也可以将解压出的整个 `codex-worker` 目录放入：
+
+- Windows：`%USERPROFILE%\.gemini\config\plugins\`
+- macOS：`~/.gemini/config/plugins/`
+
+手动升级时，先等运行中的任务完成，再关闭 App 并用新版目录整体替换旧目录。重新打开 App，在 Customizations → Installed 中找到 **Codex Worker**。[官方安装说明](https://antigravity.google/docs/plugins/#manual-plugin-installation)
 
 可以先试一次只读委派，将示例目录换成实际存在的目录：
 
@@ -36,7 +50,7 @@ agy plugin list
 | `codex_run` | 传入指令及已存在的绝对工作目录，默认立即返回 Job ID。可指定标题、模型、任意模型支持的推理强度（如 `persistent`）、权限（省略时遵循聊天 `default_sandbox`）、硬超时 `timeout_sec`、`output_schema`（JSON Schema 约束最终输出）和 `images`（最多 8 张本机图片绝对路径）；传入 `wait_sec`（0–120 秒）可同步等待短任务完成，超时未完则返回运行中详情且不会取消后台任务。传入原生 `thread_id` 可继续上一次会话，传入 `fork_thread_id` 可从已有会话分叉出独立线程并行探索（两者互斥）；设置 `ephemeral: true` 可创建不落盘的临时会话（省略时新建/分叉遵循聊天 `default_ephemeral`）。 |
 | `codex_review` | 专职只读原生代码审查（`review/start`），支持 `uncommitted_changes`（无需额外目标参数）、`base_branch`（必填 `branch`）、`commit`（必填 `sha`，可选 `commit_title`）和 `custom`（必填 `instructions`）四种审查目标，同样支持 `wait_sec`、`thread_id` 与队列并发。未指定 `thread_id` 时遵循聊天 `review_ephemeral`（默认 `true`，传 `ephemeral: false` 或关闭聊天“代码审查临时会话”可保留会话供后续续聊或分叉）；不支持 `codex_steer`，`token_usage` 可能为 `null`。 |
 | `codex_list` | 只读查看本聊天的任务摘要（含 `resumable`、实时 `token_usage`、健康状态 `health` 与活跃任务 `last_activity_age_sec`），返回当前 `concurrency` 与 `jobs`，不会唤起侧栏。支持可选的 `statuses`、`job_kind` 过滤与 `order`、`offset`、`limit` 排序切片。 |
-| `codex_result` | 传入单个 `job_id` 或多个 `job_ids`（二选一），等待并读取输出、错误、文件变更（含增删行数）、`has_diff`、`has_shell_commands`、`command_count`、`resumable`、`last_activity_age_sec` 及 Token 用量。`wait_sec` 支持最多 120 秒；传入 `job_ids` 时任一任务完成即刻返回 `ready` 与 `pending`。`include_events`（附带 `events`、`next_event_index` 与 `events_omitted`）、`since_event_index`（配合 `next_event_index` 增量拉取）、`tail_events`、`include_diff`、`include_commands`（增量事件及 diff/命令仅限单任务，支持识别常见 PowerShell 读取/列目录/搜索动作）可按需开启。`status`、`health`（`normal`/`retrying`/`quiet`/`checking`）与 `job_kind` 为英文枚举，`activity` 与事件文本为中文界面提示。 |
+| `codex_result` | 传入单个 `job_id` 或多个 `job_ids`（二选一），等待并读取输出、错误、文件变更（含增删行数）、`has_diff`、`has_shell_commands`、`command_count`、`resumable`、`last_activity_age_sec` 及 Token 用量。`wait_sec` 支持最多 120 秒；传入 `job_ids` 时任一任务完成即刻返回 `ready` 与 `pending`。`include_events`（附带 `events`、`next_event_index` 与 `events_omitted`）、`since_event_index`（配合 `next_event_index` 增量拉取）、`tail_events`、`include_diff`、`include_commands`（增量事件及 diff/命令仅限单任务，支持识别常见 PowerShell 与 POSIX shell（`zsh`/`bash`/`sh`/`dash`）包装的读取/列目录/搜索动作）可按需开启。`status`、`health`（`normal`/`retrying`/`quiet`/`checking`）与 `job_kind` 为英文枚举，`activity` 与事件文本为中文界面提示。 |
 | `codex_history` | 供侧栏分页读取当前 Job 对应的会话历史。 |
 | `codex_diff` | 供侧栏按需分块读取当前 Job 记录的 unified diff 预览。 |
 | `codex_delete_jobs` | 供侧栏删除单条已结束任务记录或清理本聊天全部已结束任务（仅移除 Worker 记录，不删除工作区或底层 Codex 会话）。 |
@@ -65,4 +79,4 @@ Job 轻量索引（任务状态、`job_kind`、`ephemeral`、`forked_from_thread
 
 ## 运行时
 
-宿主通过 `uv` 运行插件内的启动脚本，使用官方 Python MCP SDK 2.3.0、Codex Python SDK 0.175.0 和 Codex App Server。启动器依次检测 PATH 中的 CLI 和 Windows 上 Codex Desktop 自带的 CLI。通过版本检查、SDK 握手和临时只读建会话的候选会被复用，并优先探测开启 `--session-source exec`（不兼容旧版时自动回退默认启动），使常规 Worker 会话从 Codex 桌面端历史列表隐身且保留完整恢复、分叉与历史能力。都不兼容时，首次执行任务或刷新模型目录会通过 uv 安装与 SDK 同版本的原生运行时。依赖环境保存在 Antigravity 的插件数据目录中。Windows Worker 仅为自身的 Codex 进程设置 `features.prefer_mxc=true`。
+宿主通过 `uv` 运行插件内的启动脚本，使用官方 Python MCP SDK 2.3.0、Codex Python SDK 0.175.0 和 Codex App Server。启动器依次检测 PATH 中的 CLI（macOS 还会补充检索 Homebrew、`~/.local/bin` 和 `~/.cargo/bin`）以及 Codex Desktop 自带的 CLI（Windows 通过 Appx 探测 `codex.exe`，macOS 探测 `/Applications/Codex.app` 与 `~/Applications/Codex.app`）。通过版本检查、SDK 握手和临时只读建会话的候选会被复用，并优先探测开启 `--session-source exec`（不兼容旧版时自动回退默认启动），使常规 Worker 会话从 Codex 桌面端历史列表隐身且保留完整恢复、分叉与历史能力。都不兼容时，首次执行任务或刷新模型目录会通过 uv 安装与 SDK 同版本的原生运行时（按平台与 CPU 架构分目录缓存）。依赖环境保存在 Antigravity 的插件数据目录中。Windows Worker 仅为自身的 Codex 进程设置 `features.prefer_mxc=true` 并使用 Job Object 清理进程树；macOS 使用 `os.execve` 直达信号并通过进程组（`os.killpg`）清理子进程树。

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sys
 import time
 import uuid
 from collections import Counter
@@ -193,6 +194,25 @@ def _thread_id(value, name="thread_id"):
         raise ValueError(f"{name} must be a UUID") from None
 
 
+def _canonical_path(path: Path) -> Path:
+    resolved = path.resolve(strict=True)
+    if sys.platform == "darwin":
+        import fcntl
+
+        try:
+            fd = os.open(resolved, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+            try:
+                raw = fcntl.fcntl(fd, fcntl.F_GETPATH, b"\x00" * 1024)
+            finally:
+                os.close(fd)
+            real = os.fsdecode(raw.split(b"\x00", 1)[0])
+            if real:
+                return Path(real)
+        except OSError:
+            return resolved
+    return resolved
+
+
 def _reject_network_path(text, name):
     if os.name == "nt" and text.startswith(("\\\\", "//", "\\/", "/\\")):
         raise ValueError(f"{name} must not be a network or device path")
@@ -217,7 +237,7 @@ def _validate_images(images) -> tuple[str, ...]:
             raise ValueError("images item must be an absolute path")
         if not path.is_file():
             raise ValueError(f"image file not found: {text}")
-        resolved = path.resolve(strict=True)
+        resolved = _canonical_path(path)
         if not resolved.is_file():
             raise ValueError(f"image file not found: {text}")
         if resolved.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
@@ -374,7 +394,7 @@ class Job:
     @classmethod
     def from_persisted(cls, record: PersistedJob) -> Job:
         try:
-            path_key = _workspace(Path(record.cwd))
+            path_key = _workspace(_canonical_path(Path(record.cwd)))
         except OSError:
             path_key = os.path.normcase(record.cwd)
         job = cls(
@@ -750,7 +770,7 @@ class Manager:
         cwd_path = Path(cwd)
         if not cwd_path.is_absolute() or not cwd_path.is_dir():
             raise ValueError("cwd must be an absolute existing directory")
-        cwd_path = cwd_path.resolve(strict=True)
+        cwd_path = _canonical_path(cwd_path)
         if sandbox == "workspace-write" and cwd_path == Path(cwd_path.anchor):
             raise ValueError("cwd must not be a filesystem root for workspace-write")
         cwd = str(cwd_path)

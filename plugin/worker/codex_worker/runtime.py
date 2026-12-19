@@ -6,6 +6,7 @@ from contextvars import ContextVar
 from importlib.metadata import version
 import os
 from pathlib import Path
+import platform
 import shutil
 import signal
 import subprocess
@@ -88,6 +89,12 @@ def config(cwd):
 
 _install_lock = asyncio.Lock()
 PREPARE_TIMEOUT = 900
+
+
+def runtime_dir_name(sdk_version: str | None = None) -> str:
+    resolved_version = sdk_version or version("openai-codex")
+    arch = (platform.machine() or "unknown").lower()
+    return f"runtime-{resolved_version}-{sys.platform}-{arch}"
 
 
 def _wake_late_waiters(client):
@@ -397,14 +404,15 @@ async def prepare_runtime():
 async def _install_runtime():
     data = Path(os.environ["PLUGIN_DATA"])
     sdk_version = version("openai-codex")
-    target = data / f"runtime-{sdk_version}-{sys.platform}"
+    target = data / runtime_dir_name(sdk_version)
     if not target.is_dir():
         # Publish the complete wheel at once, including when another host
         # starts concurrently. An interrupted install never becomes visible.
         with TemporaryDirectory(prefix="install-", dir=data, ignore_cleanup_errors=True) as temp:
             staged = Path(temp) / "site"
+            uv_bin = os.environ.get("CODEX_WORKER_UV") or shutil.which("uv") or "uv"
             proc = await asyncio.create_subprocess_exec(
-                "uv", "pip", "install", "--python", sys.executable, "--target", str(staged),
+                uv_bin, "pip", "install", "--python", sys.executable, "--target", str(staged),
                 "--no-deps", "--only-binary", ":all:", f"openai-codex-cli-bin=={sdk_version}",
                 stdin=asyncio.subprocess.DEVNULL, stdout=sys.stderr, stderr=sys.stderr,
             )
@@ -461,7 +469,7 @@ def clear_local_cache() -> dict[str, int]:
     if not data.is_dir():
         return {"removed_files": 0, "freed_bytes": 0}
     try:
-        current_runtime = f"runtime-{version('openai-codex')}-{sys.platform}"
+        current_runtime = runtime_dir_name()
     except Exception:
         current_runtime = None
 

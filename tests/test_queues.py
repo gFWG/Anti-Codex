@@ -981,3 +981,40 @@ async def test_eviction_prefers_ephemeral_and_delete_clear_methods(tmp_path):
         await m.result("chat-A", active["id"], wait_sec=1)
     finally:
         await m.shutdown()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS APFS case-insensitive path test")
+async def test_macos_case_insensitive_write_paths_serialize(tmp_path):
+    repo = tmp_path / "MixedCaseRepo"
+    (repo / ".git").mkdir(parents=True)
+    alias = tmp_path / "mixedcaserepo"
+    if not alias.exists():
+        pytest.skip("Current macOS filesystem is case-sensitive")
+
+    gates = {}
+    seen = {}
+
+    async def runner(job):
+        job.status = "running"
+        seen[job.id] = (job.cwd, job.path_key)
+        gates[job.id] = asyncio.Event()
+        await gates[job.id].wait()
+
+    m = Manager(runner)
+    try:
+        first = m.submit("a", prompt="write-1", cwd=str(repo), sandbox="workspace-write")
+        second = m.submit("b", prompt="write-2", cwd=str(alias), sandbox="workspace-write")
+        await asyncio.sleep(0)
+        assert (await m.result("a", first["id"]))["status"] == "running"
+        assert (await m.result("b", second["id"]))["status"] == "queued"
+
+        gates[first["id"]].set()
+        await m.result("a", first["id"], wait_sec=1)
+        await asyncio.sleep(0)
+        assert (await m.result("b", second["id"]))["status"] == "running"
+        gates[second["id"]].set()
+        await m.result("b", second["id"], wait_sec=1)
+
+        assert seen[first["id"]] == seen[second["id"]]
+    finally:
+        await m.shutdown()

@@ -12,7 +12,7 @@ from mcp.client.stdio import stdio_client
 from mcp.server.mcpserver.exceptions import ToolError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugin" / "worker"))
-from codex_worker import server
+from codex_worker import runtime, server
 from codex_worker.jobs import MAX_TIMEOUT_SEC, RESULT_DIFF_BYTES, Manager
 
 
@@ -611,7 +611,7 @@ async def test_codex_delete_jobs_and_codex_cleanup_tools(monkeypatch, tmp_path):
     ctx_b = make_ctx("chat-B")
     try:
         # Prepare stale cache artifacts alongside protected entries.
-        curr_runtime = f"runtime-{version('openai-codex')}-{sys.platform}"
+        curr_runtime = runtime.runtime_dir_name()
         for d in ("venv", curr_runtime, "runtime-0.0.1-old", "install-leftover", "check"):
             (data_dir / d).mkdir()
             (data_dir / d / "marker").write_text("x", encoding="utf-8")

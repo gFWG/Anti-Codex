@@ -359,6 +359,43 @@ class BackendTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(backend._extract_command_actions(cmd_item), expected)
 
+    def test_command_action_inference_for_posix_shell_wrappers(self):
+        cases = [
+            (
+                '/bin/zsh -lc "rg --files"',
+                ["unknown"],
+                ["search"],
+            ),
+            (
+                "/bin/bash -c 'ls -la && cat README.md'",
+                [],
+                ["listFiles", "read"],
+            ),
+            (
+                'sh -l -c "grep foo bar.py"',
+                ["unknown"],
+                ["search"],
+            ),
+            (
+                "/usr/bin/env zsh -lc 'head -n 20 README.md'",
+                ["unknown"],
+                ["read"],
+            ),
+            (
+                "pytest -q",
+                ["unknown"],
+                ["unknown"],
+            ),
+        ]
+        for command_text, native_types, expected in cases:
+            cmd_item = item(
+                "commandExecution",
+                id="cmd",
+                command=command_text,
+                command_actions=[NS(root=NS(type=t)) for t in native_types],
+            )
+            self.assertEqual(backend._extract_command_actions(cmd_item), expected)
+
     async def test_metadata_backfill_reroute_live_usage_and_diffs(self):
         live_usages = []
         handle = Handle([

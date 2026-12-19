@@ -71,6 +71,13 @@ _PWSH_WRAPPER_RE = re.compile(
     r'(?:-(?:command|c))\s+(?P<body>.+)$',
     re.IGNORECASE | re.DOTALL,
 )
+_POSIX_SHELL_WRAPPER_RE = re.compile(
+    r'^\s*(?:(?:/usr/bin/env|env)\s+)?'
+    r'(?:"(?:[^"]*/)?(?:zsh|bash|dash|sh)"|\'(?:[^\']*/)?(?:zsh|bash|dash|sh)\'|(?:[^\s"\']*/)?(?:zsh|bash|dash|sh))\s+'
+    r'(?:(?:--(?:login|noprofile|norc|posix|interactive)|-[a-zA-Z]+)\s+)*'
+    r'(?:-[a-zA-Z]*c)\s+(?P<body>.+)$',
+    re.DOTALL,
+)
 _CMD_SPLIT_RE = re.compile(r"\s*(?:\|\||&&|[|;\r\n]+)\s*")
 _COMMAND_ACTION_MAP = {
     "rg": "search",
@@ -102,7 +109,7 @@ def _infer_command_actions(raw_command: str | None) -> list[str]:
     if not isinstance(raw_command, str) or not raw_command.strip():
         return []
     inner = raw_command.strip()
-    match = _PWSH_WRAPPER_RE.match(inner)
+    match = _PWSH_WRAPPER_RE.match(inner) or _POSIX_SHELL_WRAPPER_RE.match(inner)
     if match:
         inner = _strip_matching_quotes(match.group("body"))
     inferred: list[str] = []

@@ -5,7 +5,7 @@
 
   <p>
     <a href="https://github.com/gFWG/Anti-Codex/releases/latest"><img src="https://img.shields.io/badge/release-v1.0.0-2563eb" alt="Release v1.0.0" /></a>
-    <img src="https://img.shields.io/badge/platform-Windows-0ea5e9" alt="Platform Windows" />
+    <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20(Apple%20Silicon)-0ea5e9" alt="Platform Windows and macOS (Apple Silicon)" />
     <img src="https://img.shields.io/badge/python-%3E%3D3.12-3776ab" alt="Python >=3.12" />
     <img src="https://img.shields.io/badge/MCP_SDK-2.3.0-16a34a" alt="MCP SDK 2.3.0" />
     <img src="https://img.shields.io/badge/Codex_SDK-0.175.0-6366f1" alt="Codex SDK 0.175.0" />
@@ -43,11 +43,11 @@
 
 ## 环境要求
 
-- **操作系统**：Windows（支持检测 `PATH` 中的 Codex CLI 以及 Codex Desktop 自带 CLI）
+- **操作系统**：Windows、macOS（Apple Silicon / `arm64`，暂不针对 Intel Mac 预置预编译依赖；支持检测 `PATH` 中的 Codex CLI 以及 Codex Desktop 自带 CLI）
 - **宿主应用**：Antigravity App
 - **前置工具**：
-  - 已在运行 Antigravity App 的同一 Windows 账户下登录 Codex
-  - `uv` 已加入 `PATH`（首次启动时由 `uv` 自动准备 Python 3.12 与锁定依赖）
+  - 已在运行 Antigravity App 的同一系统账户下登录 Codex
+  - `uv` 已加入 `PATH`（macOS 启动器还会补充检索 `/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin`、`~/.cargo/bin`；首次启动时由 `uv` 自动准备 Python 3.12 与锁定依赖）
   - 仅在修改前端源码时需要 `pnpm` 和 Node.js
 
 ## 安装与升级
@@ -57,8 +57,17 @@
 1. 前往 [Releases](https://github.com/gFWG/Anti-Codex/releases/latest) 下载最新的 `codex-worker-1.0.0.zip` 并解压到临时目录。
 2. 在解压目录中运行（目标目录应包含 `plugin.json`）：
 
+Windows (PowerShell)：
+
 ```powershell
 agy plugin install .\codex-worker
+agy plugin list
+```
+
+macOS (zsh / bash)：
+
+```bash
+agy plugin install ./codex-worker
 agy plugin list
 ```
 
@@ -66,9 +75,8 @@ agy plugin list
 
 将解压出的整个 `codex-worker` 目录复制到：
 
-```text
-%USERPROFILE%\.gemini\config\plugins\
-```
+- Windows：`%USERPROFILE%\.gemini\config\plugins\`
+- macOS：`~/.gemini/config/plugins/`
 
 重启 Antigravity App，即可在 **Customizations → Installed** 中看到 **Codex Worker**。[官方安装说明](https://antigravity.google/docs/plugins/#manual-plugin-installation)
 
@@ -171,9 +179,9 @@ uv run --project plugin/worker --no-sync python tests/measure_startup.py
 ## 运行时与存储说明
 
 - **依赖版本**：官方 Python MCP SDK `2.3.0`、Codex Python SDK `0.175.0` 和 Codex App Server。
-- **CLI 自动探测**：启动器依次探测 `PATH` 中的 Codex CLI 和 Windows 上 Codex Desktop 自带 CLI，验证版本、SDK 握手与临时只读建会话通过后复用；若均不兼容，则在首次执行任务或刷新模型目录时通过 `uv` 安装与 SDK 同版本的原生运行时。
-- **本地存储**：轻量 Job 索引与聊天设置存储在 Antigravity 插件数据目录的 `state.db` 中（每聊天最多保留 32 条、进程最多 128 条；提示词原文、完整输出、Diff、活动与命令明细仅存内存）。
-- **Windows 特性**：Worker 仅为自身拉起的 Codex 进程设置 `features.prefer_mxc=true`。
+- **CLI 自动探测**：启动器依次探测 `PATH` 中的 Codex CLI（macOS 还会补充检索 Homebrew、`~/.local/bin` 和 `~/.cargo/bin`）以及 Codex Desktop 自带 CLI（Windows 通过 Appx 探测 `codex.exe`，macOS 探测 `/Applications/Codex.app` 与 `~/Applications/Codex.app`），验证版本、SDK 握手和临时只读建会话通过后复用；若均不兼容，则在首次执行任务或刷新模型目录时通过 `uv` 安装与 SDK 同版本的原生运行时。
+- **本地存储**：轻量 Job 索引与聊天设置存储在 Antigravity 插件数据目录的 `state.db` 中（每聊天最多保留 32 条、进程最多 128 条；提示词原文、完整输出、Diff、活动与命令明细仅存内存）。回退运行时缓存按 `runtime-<sdk_version>-<platform>-<arch>` 分目录隔离，避免混用架构不兼容的二进制。
+- **平台特性**：Windows Worker 仅为自身拉起的 Codex 进程设置 `features.prefer_mxc=true`，并使用 Job Object 确保进程树随父进程退出；macOS 使用 `os.execve` 原地替换启动器进程以直达信号，并通过进程组（`os.killpg`）清理子进程树，同时通过 `F_GETPATH` 规范化 APFS 大小写路径以保障写任务互斥。
 - **超时边界**：任务默认硬时限 24 小时（可按调用在 `1–86,400` 秒覆盖）；Antigravity 宿主默认连接/发现超时 5 分钟、单次工具调用超时 3 分钟，因此 `wait_sec` 上限为 120 秒。[Antigravity MCP 超时文档](https://antigravity.google/docs/mcp/#mcp-server-timeouts)
 
 ## Windows 实测记录
