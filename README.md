@@ -4,7 +4,7 @@
   <p>在 Antigravity App 聊天中将编程、调研与代码审查任务异步委派给本机 Codex，并通过独立侧栏实时跟踪进度、文件变更、Diff 与会话历史。</p>
 
   <p>
-    <a href="https://github.com/gFWG/Anti-Codex/releases/latest"><img src="https://img.shields.io/badge/release-v1.0.0-2563eb" alt="Release v1.0.0" /></a>
+    <a href="https://github.com/gFWG/Anti-Codex/releases/latest"><img src="https://img.shields.io/badge/release-v1.0.1-2563eb" alt="Release v1.0.1" /></a>
     <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20(Apple%20Silicon)-0ea5e9" alt="Platform Windows and macOS (Apple Silicon)" />
     <img src="https://img.shields.io/badge/python-%3E%3D3.12-3776ab" alt="Python >=3.12" />
     <img src="https://img.shields.io/badge/MCP_SDK-2.3.0-16a34a" alt="MCP SDK 2.3.0" />
@@ -54,7 +54,7 @@
 
 ### 方式一：通过 Antigravity CLI 安装（推荐）
 
-1. 前往 [Releases](https://github.com/gFWG/Anti-Codex/releases/latest) 下载最新的 `codex-worker-1.0.0.zip` 并解压到临时目录。
+1. 前往 [Releases](https://github.com/gFWG/Anti-Codex/releases/latest) 下载最新的 `codex-worker-1.0.1.zip` 并解压到临时目录。
 2. 在解压目录中运行（目标目录应包含 `plugin.json`）：
 
 Windows (PowerShell)：
@@ -150,10 +150,10 @@ pnpm --dir frontend install --frozen-lockfile
 pnpm --dir frontend run build
 node --test tests/test_panel_connection.mjs
 
-# 2. 插件校验与打包（生成 dist/codex-worker-1.0.0.zip）
+# 2. 插件校验与打包（生成 dist/codex-worker-1.0.1.zip）
 agy plugin validate --strict ./plugin
 uv run --no-project --python 3.12 python scripts/package_plugin.py
-agy plugin validate --strict ./dist/codex-worker-1.0.0.zip
+agy plugin validate --strict ./dist/codex-worker-1.0.1.zip
 ```
 
 后端单元测试：
